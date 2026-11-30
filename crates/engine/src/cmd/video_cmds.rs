@@ -1,10 +1,13 @@
 //! Layer › Video Layers (and Rasterize › Video). A video layer holds a stack of frames; the
 //! layer's displayed raster content is the frame at the timeline playhead, kept in sync by [`sync`]
 //! after any edit or navigation. Paint, fills and filters edit that displayed content, so [`store`]
-//! writes it back into the playhead's frame before anything re-syncs. Headless and scriptable. Frame persistence in `.pcraft` is a
-//! follow-up; a saved document keeps the current frame as the layer's content.
+//! writes it back into the playhead's frame before anything re-syncs. Headless and scriptable.
+//!
+//! A clip covers part of the timeline (its start and trims, [`VideoData::source_at`]); outside it
+//! the layer is empty. An edit there, or while Show Altered Video is off, has no frame to go into
+//! and is refused ([`refuse_lost_edit`]).
 
-use photocraft_doc::{Document, Layer, LayerContent, Timeline, VideoData};
+use photocraft_doc::{Document, Layer, LayerContent, LayerId, Timeline, VideoData};
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
@@ -46,25 +49,48 @@ fn check_gif_budget(w: u64, h: u64, frames: u64) -> std::result::Result<(), Stri
     Ok(())
 }
 
-/// Set every video layer's displayed content to its frame at the playhead.
-pub fn sync(doc: &mut Document) {
-    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    sync_layers(&mut doc.layers, cur);
+/// The playhead and the rate it moves at; `None` in a document without a timeline.
+pub(crate) type Clock = Option<(usize, f32)>;
+
+pub(crate) fn clock(doc: &Document) -> Clock {
+    doc.timeline.as_ref().map(|t| (t.current, t.fps))
 }
 
-fn sync_layers(layers: &mut [Layer], cur: usize) {
+/// The footage frame a video layer shows: the one at the playhead, `None` with the playhead
+/// outside the clip. Without a timeline, the clip's first.
+pub(crate) fn source_frame(v: &VideoData, clock: Clock) -> Option<usize> {
+    match clock {
+        Some((at, fps)) => v.source_at(at, fps),
+        None => Some(v.shown()).filter(|r| !r.is_empty()).map(|r| r.start),
+    }
+}
+
+/// Whether the layer's displayed content is the original footage rather than its painted frames.
+pub(crate) fn shows_original(v: &VideoData) -> bool {
+    !v.show_altered && v.original_frames.is_some()
+}
+
+/// Set every video layer's displayed content to its frame at the playhead (empty outside its
+/// clip), and mark the still layers the playhead is outside the frame range of.
+pub fn sync(doc: &mut Document) {
+    let clock = clock(doc);
+    sync_layers(&mut doc.layers, clock);
+    doc.sync_frame_ranges();
+}
+
+pub(crate) fn sync_layers(layers: &mut [Layer], clock: Clock) {
     for l in layers.iter_mut() {
-        let frame = l.video.as_ref().and_then(|v| {
-            let visible = if v.show_altered { &v.frames } else { v.original_frames.as_ref().unwrap_or(&v.frames) };
-            visible.get(cur.min(visible.len().saturating_sub(1))).cloned()
-        });
-        if let Some(f) = frame
-            && let LayerContent::Raster(s) = &mut l.content
+        if let (Some(v), LayerContent::Raster(s)) = (&l.video, &mut l.content)
+            && !v.is_empty()
         {
-            *s = f;
+            let visible = if v.show_altered { &v.frames } else { v.original_frames.as_ref().unwrap_or(&v.frames) };
+            *s = match source_frame(v, clock).and_then(|at| visible.get(at)) {
+                Some(frame) => frame.clone(),
+                None => Surface::with_default(s.format(), &s.default_pixel()),
+            };
         }
         if let Some(ch) = l.children_mut() {
-            sync_layers(ch, cur);
+            sync_layers(ch, clock);
         }
     }
 }
@@ -72,26 +98,88 @@ fn sync_layers(layers: &mut [Layer], cur: usize) {
 /// Keep edits made to every video layer's displayed content (paint, fills, filters) by writing it
 /// back into its frame at the playhead. Call before moving the playhead or re-syncing.
 pub fn store(doc: &mut Document) {
-    let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
-    store_layers(&mut doc.layers, cur);
+    let clock = clock(doc);
+    store_layers(&mut doc.layers, clock);
 }
 
-fn store_layers(layers: &mut [Layer], cur: usize) {
+pub(crate) fn store_layers(layers: &mut [Layer], clock: Clock) {
     for l in layers.iter_mut() {
         if let (Some(v), LayerContent::Raster(s)) = (&mut l.video, &l.content) {
-            let at = cur.min(v.frames.len().saturating_sub(1));
             // When showing the original, the layer's displayed surface is a preview,
             // not an edit to write over the altered frame (#3060).
-            if (v.show_altered || v.original_frames.is_none())
+            if !shows_original(v)
+                && let Some(at) = source_frame(v, clock)
                 && let Some(f) = v.frames.get_mut(at)
             {
                 *f = s.clone();
             }
         }
         if let Some(ch) = l.children_mut() {
-            store_layers(ch, cur);
+            store_layers(ch, clock);
         }
     }
+}
+
+/// Why an edit of a video layer showing its original footage is refused.
+pub const ALTERED_OFF: &str = "Could not complete your request because the video layer is showing its original footage. Turn on Layer > Video Layers > Show Altered Video to edit it.";
+/// Why an edit with the playhead outside the layer's clip is refused.
+pub const OUTSIDE_CLIP: &str = "Could not complete your request because the playhead is outside the video layer's clip.";
+
+/// Why the pixels `l` shows can't be edited: they are a video layer's original footage, or the
+/// playhead is outside its clip, so nothing would keep the edit. `None` for any other layer.
+pub fn edit_refusal(doc: &Document, l: &Layer) -> Option<&'static str> {
+    let v = l.video.as_ref().filter(|v| !v.is_empty())?;
+    if source_frame(v, clock(doc)).is_none() {
+        return Some(OUTSIDE_CLIP);
+    }
+    shows_original(v).then_some(ALTERED_OFF)
+}
+
+fn same_tiles(a: &Surface, b: &Surface) -> bool {
+    a.tile_count() == b.tile_count() && a.tiles().zip(b.tiles()).all(|((ca, ta), (cb, tb))| ca == cb && std::sync::Arc::ptr_eq(ta, tb))
+}
+
+/// Refuses an edit that changed the pixels a video layer shows where nothing keeps them
+/// ([`edit_refusal`]): the next frame change would throw it away without a word.
+pub(crate) fn refuse_lost_edit(before: &Document, after: &Document) -> Result<()> {
+    if before.timeline != after.timeline {
+        return Ok(());
+    }
+    for (_, _, l) in after.walk() {
+        let Some(v) = &l.video else { continue };
+        let Some(why) = edit_refusal(after, l) else { continue };
+        let Some(was) = before.layer(l.id) else { continue };
+        let (Some(old), LayerContent::Raster(shown), LayerContent::Raster(old_shown)) = (&was.video, &l.content, &was.content) else { continue };
+        // An edit of the whole clip (moving it, turning the canvas) changes its frames too.
+        let frames_kept = old == v && old.frames.iter().zip(&v.frames).all(|(a, b)| same_tiles(a, b));
+        if frames_kept && !same_tiles(shown, old_shown) {
+            return Err(EngineError::Other(why.into()));
+        }
+    }
+    Ok(())
+}
+
+/// Applies `op` to every frame of a video layer, painted and original, keeping unpainted frames
+/// sharing their original's tiles. The displayed content must hold the same pixels as its frame
+/// ([`store`]) and gets the same `op` from the caller.
+pub(crate) fn map_frames(v: &mut VideoData, mut op: impl FnMut(&Surface) -> Result<Surface>) -> Result<()> {
+    let VideoData { frames, original_frames, .. } = v;
+    for (i, frame) in frames.iter_mut().enumerate() {
+        let original = original_frames.as_mut().and_then(|o| o.get_mut(i));
+        match original {
+            Some(original) if same_tiles(frame, original) => {
+                *frame = op(frame)?;
+                *original = frame.clone();
+            }
+            Some(original) => {
+                *frame = op(frame)?;
+                *original = op(original)?;
+            }
+            None => *frame = op(frame)?,
+        }
+    }
+    v.share_unpainted_tiles();
+    Ok(())
 }
 
 /// The active layer, if it's a video layer.
@@ -107,6 +195,11 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document".into())
 }
 
+/// The timeline length a clip needs: the frame it ends before, 1 at least.
+pub(crate) fn clip_end(v: &VideoData, timeline_fps: f32) -> usize {
+    usize::try_from(v.span(timeline_fps).end).unwrap_or(1).max(1)
+}
+
 /// Grow the timeline to at least `frames` frames (never shrink it). Only a work area that reached
 /// the old end follows the new end; a narrowed one stays where the user put it (#4170).
 fn grow_duration(t: &mut Timeline, frames: usize) {
@@ -118,23 +211,40 @@ fn grow_duration(t: &mut Timeline, frames: usize) {
     t.clamp();
 }
 
-/// Edit the active video layer's [`VideoData`] at the playhead, then re-sync the displayed frame.
-fn edit_video(s: &mut Session, label: &str, f: impl FnOnce(&mut VideoData, usize) -> Result<()>) -> Result<Value> {
+/// Edit the active video layer's [`VideoData`], then re-sync the displayed frame. `f` gets the
+/// footage frame at the playhead, `None` with the playhead outside the clip.
+fn edit_video(s: &mut Session, label: &str, f: impl FnOnce(&mut VideoData, Option<usize>) -> Result<()>) -> Result<Value> {
     let count = s.edit(label, |doc, active| {
         store(doc);
-        let cur = doc.timeline.as_ref().map_or(0, |t| t.current);
+        let clock = clock(doc);
         let id = active.ok_or(EngineError::NoDocument)?;
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let v = l.video.as_mut().ok_or_else(|| EngineError::BadParams { cmd: label.into(), msg: "the active layer is not a video layer".into() })?;
-        f(v, cur)?;
+        f(v, source_frame(v, clock))?;
         let n = v.frames.len();
-        if let Some(t) = &mut doc.timeline {
-            grow_duration(t, n);
+        if let Some((_, fps)) = clock {
+            let end = clip_end(v, fps);
+            if let Some(t) = &mut doc.timeline {
+                grow_duration(t, end);
+            }
         }
         sync(doc);
         Ok(n)
     })?;
     Ok(json!({"frames": count}))
+}
+
+/// [`edit_video`] for a command about the frame at the playhead.
+fn edit_frame(s: &mut Session, label: &str, f: impl FnOnce(&mut VideoData, usize) -> Result<()>) -> Result<Value> {
+    edit_video(s, label, |v, at| f(v, at.ok_or_else(|| EngineError::Other(OUTSIDE_CLIP.into()))?))
+}
+
+/// Adds (`1`) or removes (`-1`) a frame's worth of the trimmed end when one is inserted or
+/// deleted before it, so the clip keeps showing the same footage.
+fn shift_trim_out(v: &mut VideoData, at: usize, by: isize) {
+    if let Some(end) = v.trim_out.filter(|end| at < *end) {
+        v.trim_out = Some(end.saturating_add_signed(by));
+    }
 }
 
 fn blank_of(fmt: photocraft_color::PixelFormat) -> Surface {
@@ -177,9 +287,10 @@ fn new_blank(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn insert_blank(s: &mut Session, _p: &Value) -> Result<Value> {
     let fmt = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
-    edit_video(s, "Insert Blank Frame", move |v, cur| {
+    edit_frame(s, "Insert Blank Frame", move |v, cur| {
         check_frame_growth(v.frames.len(), v.original_frames.as_ref().map(Vec::len))?;
         let at = cur.saturating_add(1).min(v.frames.len());
+        shift_trim_out(v, cur, 1);
         v.frames.insert(at, blank_of(fmt));
         if let Some(original) = &mut v.original_frames {
             // The stacks stay aligned, but never index past a shorter one.
@@ -190,10 +301,11 @@ fn insert_blank(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn duplicate_frame(s: &mut Session, _p: &Value) -> Result<Value> {
-    edit_video(s, "Duplicate Frame", |v, cur| {
+    edit_frame(s, "Duplicate Frame", |v, cur| {
         if let Some(f) = v.frames.get(cur) {
             check_frame_growth(v.frames.len(), v.original_frames.as_ref().map(Vec::len))?;
             let f = f.clone();
+            shift_trim_out(v, cur, 1);
             if let Some(original) = &mut v.original_frames {
                 let orig = original.get(cur).cloned().unwrap_or_else(|| blank_of(f.format()));
                 original.insert((cur + 1).min(original.len()), orig);
@@ -205,8 +317,9 @@ fn duplicate_frame(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn delete_frame(s: &mut Session, _p: &Value) -> Result<Value> {
-    edit_video(s, "Delete Frame", |v, cur| {
+    edit_frame(s, "Delete Frame", |v, cur| {
         if v.frames.len() > 1 && cur < v.frames.len() {
+            shift_trim_out(v, cur, -1);
             v.frames.remove(cur);
             if let Some(original) = &mut v.original_frames
                 && cur < original.len()
@@ -220,7 +333,7 @@ fn delete_frame(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn restore_frame(s: &mut Session, _p: &Value) -> Result<Value> {
     let fmt = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
-    edit_video(s, "Restore Frame", move |v, cur| {
+    edit_frame(s, "Restore Frame", move |v, cur| {
         let original = v.original_frames.as_ref().and_then(|frames| frames.get(cur)).cloned();
         if let Some(f) = v.frames.get_mut(cur) {
             *f = original.unwrap_or_else(|| blank_of(fmt));
@@ -713,27 +826,12 @@ impl<'a> FootageBuilder<'a> {
     }
 }
 
-/// Load frames from `path`: a single image (1 frame, or every frame of an animated GIF or WebP), or a
-/// directory of images (sorted = an image sequence). Each becomes a full raster frame in the
-/// target document's format and colour profile.
-fn load_frames(path: &str, target: &FootageTarget, opts: &photocraft_io::ImportOptions) -> Result<Footage> {
-    let p = std::path::Path::new(path);
-    let files: Vec<std::path::PathBuf> = if p.is_dir() {
-        let mut v: Vec<_> = std::fs::read_dir(p)
-            .map_err(|e| EngineError::Other(format!("read dir `{path}`: {e}")))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|f| is_footage_image(f))
-            .collect();
-        v.sort();
-        v
-    } else {
-        vec![p.to_path_buf()]
-    };
-    if files.is_empty() {
-        return Err(EngineError::Other(format!("no images in `{path}`")));
-    }
+/// Load frames from `files` in order: one per image of a sequence, or every frame of a lone
+/// animated GIF or WebP or multi-page TIFF. Each becomes a full raster frame in the target
+/// document's format and colour profile.
+fn load_frames(files: &[std::path::PathBuf], target: &FootageTarget, opts: &photocraft_io::ImportOptions) -> Result<Footage> {
     let mut footage = FootageBuilder::new(target, files.len());
-    for f in &files {
+    for f in files {
         let bytes = std::fs::read(f).map_err(|e| EngineError::Other(format!("read `{}`: {e}", f.display())))?;
         footage.add_file(f, &f.to_string_lossy(), &bytes, opts)?;
     }
@@ -751,7 +849,11 @@ fn is_footage_image(f: &std::path::Path) -> bool {
 /// Put loaded footage into the active document as a new video layer named after `name` above
 /// the active layer, creating or growing the timeline to hold it. `fps` (the caller's) wins,
 /// then the rate the footage implies, then 30.
-fn insert_video_layer(s: &mut Session, footage: Footage, fps: Option<f32>, name: &str, source: String) -> Result<Value> {
+///
+/// `first_number` is the footage's first frame number (`plate.1011.exr`): a timeline without
+/// footage starts counting there, and footage added to a numbered timeline goes where its
+/// numbers say ([`align_footage`]).
+fn insert_video_layer(s: &mut Session, footage: Footage, fps: Option<f32>, name: &str, source: String, first_number: Option<i64>) -> Result<Value> {
     let Footage { frames, fps: footage_fps } = footage;
     let named_fps = fps;
     let fps = named_fps.or(footage_fps).unwrap_or(30.0);
@@ -759,19 +861,25 @@ fn insert_video_layer(s: &mut Session, footage: Footage, fps: Option<f32>, name:
     let n = frames.len();
     let id = s.edit("New Video Layer from File", |doc, active| {
         store(doc);
+        let first_footage = !doc.walk().iter().any(|(_, _, l)| l.video.is_some());
         if doc.timeline.is_none() {
             doc.timeline = Some(Timeline::new(n, fps));
-        } else if let Some(t) = &mut doc.timeline {
-            grow_duration(t, n);
+        } else if let Some(t) = &mut doc.timeline
             // A rate the caller names is the footage's real one: the timeline plays at it, rather
             // than keeping the rate an earlier layer or Create Video Timeline gave it.
-            if let Some(rate) = named_fps {
-                t.fps = rate;
-            }
+            && let Some(rate) = named_fps
+        {
+            t.fps = rate;
         }
+        let start = align_footage(doc, first_number, n, first_footage);
         let name = doc.next_layer_name(name);
         let mut l = Layer::raster(name, fmt);
         let mut v = VideoData::new(frames, fps);
+        v.start = start;
+        if let Some(t) = &mut doc.timeline {
+            let end = clip_end(&v, t.fps);
+            grow_duration(t, end);
+        }
         v.original_frames = Some(v.frames.clone());
         v.source = photocraft_doc::VideoSource::File { path: source };
         // The first frame is the layer's content before it is placed: an active artboard takes
@@ -788,17 +896,224 @@ fn insert_video_layer(s: &mut Session, footage: Footage, fps: Option<f32>, name:
     Ok(json!({"layer": id.0, "frames": n}))
 }
 
+/// Most frames a timeline grows by to line footage up by its frame numbers. Past it the numbers
+/// don't belong together (a timecode-numbered clip beside a plate) and the footage starts on the
+/// timeline's first frame.
+const MAX_ALIGN_GAP: i64 = 10_000;
+
+/// Where footage whose first frame is number `first_number` starts on the document's timeline,
+/// which counts from it when this is its `first_footage`. Footage numbered before the timeline's
+/// start moves the start there, keeping everything else on the numbers it had.
+fn align_footage(doc: &mut Document, first_number: Option<i64>, frames: usize, first_footage: bool) -> i64 {
+    let (Some(number), Some(t)) = (first_number, &mut doc.timeline) else { return 0 };
+    if first_footage {
+        if t.start_number == 0 {
+            t.start_number = number.clamp(-photocraft_doc::MAX_START_NUMBER, photocraft_doc::MAX_START_NUMBER);
+            return 0;
+        }
+    } else if t.start_number == 0 {
+        // Nobody numbered this timeline.
+        return 0;
+    }
+    let start = number.saturating_sub(t.start_number);
+    let end = start.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
+    let beyond = end.saturating_sub(i64::try_from(t.duration).unwrap_or(i64::MAX));
+    if start < -MAX_ALIGN_GAP || beyond > MAX_ALIGN_GAP.saturating_add(i64::try_from(frames).unwrap_or(0)) {
+        return 0;
+    }
+    if start < 0 {
+        shift_timeline(doc, start.unsigned_abs() as usize);
+        return 0;
+    }
+    start
+}
+
+/// Adds `by` frames before the timeline's first: its start number goes down by that and every
+/// clip, frame range, the work area and the playhead keep the numbers they had.
+fn shift_timeline(doc: &mut Document, by: usize) {
+    fn rec(layers: &mut [Layer], by: usize) {
+        for l in layers {
+            if let Some(v) = &mut l.video {
+                v.start = v.start.saturating_add(i64::try_from(by).unwrap_or(0));
+            }
+            if let Some(r) = &mut l.frame_range {
+                *r = photocraft_doc::FrameRange { first: r.first.saturating_add(by), last: r.last.saturating_add(by) };
+            }
+            if let Some(ch) = l.children_mut() {
+                rec(ch, by);
+            }
+        }
+    }
+    rec(&mut doc.layers, by);
+    if let Some(t) = &mut doc.timeline {
+        let whole = t.work_start == 0 && t.work_end >= t.duration;
+        t.start_number = t.start_number.saturating_sub(i64::try_from(by).unwrap_or(0));
+        t.duration = t.duration.saturating_add(by).min(crate::timeline_cmds::MAX_DURATION);
+        t.current = t.current.saturating_add(by);
+        t.work_end = t.work_end.saturating_add(by);
+        t.work_start = if whole { 0 } else { t.work_start.saturating_add(by) };
+        t.clamp();
+    }
+}
+
+/// The frame number in a footage file's name: its last run of digits (`plate.1001.exr` is 1001),
+/// `None` without one. A minus sign belongs to it only after a dot or an underscore.
+pub fn frame_number(path: &str) -> Option<i64> {
+    let stem = std::path::Path::new(path).file_stem()?.to_str()?;
+    let end = stem.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let head = stem.get(..end)?.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = stem.get(head.len()..end)?;
+    if digits.len() > 9 {
+        return None;
+    }
+    let n = digits.parse::<i64>().ok()?;
+    Some(if head.ends_with(".-") || head.ends_with("_-") { -n } else { n })
+}
+
 fn new_from_file(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = p
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EngineError::BadParams { cmd: "layer.videoLayers.newVideoLayerFromFile".into(), msg: "need `path`".into() })?
-        .to_string();
+    let cmd = "layer.videoLayers.newVideoLayerFromFile";
+    let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "need `path`".into() })?.to_string();
+    let files = footage_files(&path, sequence_param(cmd, p)?)?;
     let target = FootageTarget::of(s, None)?;
-    let footage = load_frames(&path, &target, &footage_import_options(s))?;
-    let fps = crate::timeline_cmds::fps_param("layer.videoLayers.newVideoLayerFromFile", p)?;
-    let name = std::path::Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("Video").to_string();
-    insert_video_layer(s, footage, fps, &name, path)
+    let footage = load_frames(&files, &target, &footage_import_options(s))?;
+    let fps = crate::timeline_cmds::fps_param(cmd, p)?;
+    let name = footage_name(&files, &path);
+    let number = if files.len() > 1 { files.first().and_then(|f| frame_number(&f.to_string_lossy())) } else { None };
+    insert_video_layer(s, footage, fps, &name, footage_source(&files, path), number)
+}
+
+/// The optional `sequence` param of a footage command: whether a numbered file brings its whole
+/// image sequence.
+fn sequence_param(cmd: &str, p: &Value) -> Result<bool> {
+    match p.get("sequence") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(EngineError::BadParams { cmd: cmd.into(), msg: format!("`sequence` must be true or false, got {v}") }),
+    }
+}
+
+/// A video layer's name for the footage `files`: a sequence's name without its frame number.
+fn footage_name(files: &[std::path::PathBuf], path: &str) -> String {
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("Video");
+    let name = if files.len() > 1 { stem.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['.', '_', '-', ' ']) } else { stem };
+    if name.is_empty() { stem.to_string() } else { name.to_string() }
+}
+
+/// Open Image Sequence: a new document of the first file's size, depth and profile with the whole
+/// sequence as its video layer, on a timeline numbered as the files are.
+fn open_sequence(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.openImageSequence";
+    let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "need `path`".into() })?.to_string();
+    let fps = crate::timeline_cmds::fps_param(cmd, p)?;
+    let files = footage_files(&path, true)?;
+    let first = files.first().ok_or_else(|| EngineError::Other(format!("no images in `{path}`")))?;
+    let bytes = std::fs::read(first).map_err(|e| EngineError::Other(format!("read `{}`: {e}", first.display())))?;
+    let first_name = first.to_string_lossy().into_owned();
+    let mut doc = crate::file_cmds::import_with_options(&first_name, &bytes, &footage_import_options(s))?;
+    crate::file_cmds::tag_exr_colorspace(s, &first_name, &mut doc);
+    doc.layers.clear();
+    doc.channels.clear();
+    doc.selection = None;
+    doc.timeline = None;
+    let name = footage_name(&files, &first_name);
+    doc.name = name.clone();
+    let before = s.active_index();
+    s.add_document(doc, None);
+    let loaded = FootageTarget::of(s, None).and_then(|target| load_frames(&files, &target, &footage_import_options(s)));
+    let number = if files.len() > 1 { frame_number(&first_name) } else { None };
+    let made = loaded.and_then(|footage| insert_video_layer(s, footage, fps, &name, footage_source(&files, path), number));
+    match made {
+        Ok(r) => {
+            // Opening isn't an edit: the document starts its history here.
+            let index = s.active_index().ok_or(EngineError::NoDocument)?;
+            if let Some(st) = s.active_mut() {
+                let layer = st.active_layer;
+                *st = crate::DocState::new((*st.doc).clone(), None);
+                st.active_layer = layer;
+                // Nothing has saved it yet.
+                st.saved_revision = 0;
+            }
+            Ok(json!({"document": index, "layer": r["layer"], "frames": r["frames"]}))
+        }
+        Err(e) => {
+            if let Some(i) = s.active_index() {
+                s.close(i);
+            }
+            if let Some(i) = before {
+                s.set_active(i);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// What a video layer remembers as its footage: the folder or the first file of a sequence.
+fn footage_source(files: &[std::path::PathBuf], path: String) -> String {
+    match files.first() {
+        Some(first) if files.len() > 1 && !std::path::Path::new(&path).is_dir() => first.to_string_lossy().into_owned(),
+        _ => path,
+    }
+}
+
+/// The files of the numbered image sequence `path` belongs to, in frame order: those in its folder
+/// that differ from it only in their last run of digits. Just `path` when it isn't numbered or has
+/// no siblings.
+pub fn sequence_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    /// A name as (before the number, the number, after it, its digit count).
+    fn split(name: &str) -> Option<(&str, u64, &str, usize)> {
+        let stem_end = name.rfind('.').unwrap_or(name.len());
+        let stem = name.get(..stem_end)?;
+        let end = stem.rfind(|c: char| c.is_ascii_digit())? + 1;
+        let head = stem.get(..end)?.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = stem.get(head.len()..end)?;
+        Some((head, digits.parse().ok()?, name.get(end..)?, digits.len()))
+    }
+    let alone = || vec![path.to_path_buf()];
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return alone() };
+    let Some((head, _, tail, digits)) = split(name) else { return alone() };
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let Ok(entries) = std::fs::read_dir(folder) else { return alone() };
+    let mut found: Vec<(u64, std::path::PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let other = e.file_name();
+            let (h, n, t, d) = split(other.to_str()?)?;
+            // The same padding: `f.1001` and `f.01001` are different sequences, but `f.9` is
+            // followed by `f.10`.
+            let padded = d == digits || (n.to_string().len() == d && d > digits) || (d < digits && n.to_string().len() == d && digits_unpadded(name));
+            (h == head && t.eq_ignore_ascii_case(tail) && padded).then(|| (n, folder.join(&other)))
+        })
+        .collect();
+    found.sort();
+    found.dedup_by_key(|(n, _)| *n);
+    if found.len() < 2 { alone() } else { found.into_iter().map(|(_, p)| p).collect() }
+}
+
+/// Whether a file name's frame number has no leading zeros.
+fn digits_unpadded(name: &str) -> bool {
+    let stem = name.rfind('.').and_then(|i| name.get(..i)).unwrap_or(name);
+    let Some(end) = stem.rfind(|c: char| c.is_ascii_digit()) else { return false };
+    let head = stem.get(..=end).unwrap_or("").trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    stem.get(head..=end).is_some_and(|d| d == "0" || !d.starts_with('0'))
+}
+
+/// The footage files of a command's `path`: a folder's images in name order, the numbered sequence
+/// the file belongs to with `sequence`, else the file itself.
+fn footage_files(path: &str, sequence: bool) -> Result<Vec<std::path::PathBuf>> {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        let mut v: Vec<_> = std::fs::read_dir(p)
+            .map_err(|e| EngineError::Other(format!("read dir `{path}`: {e}")))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|f| is_footage_image(f))
+            .collect();
+        v.sort();
+        if v.is_empty() {
+            return Err(EngineError::Other(format!("no images in `{path}`")));
+        }
+        return Ok(v);
+    }
+    Ok(if sequence { sequence_files(p) } else { vec![p.to_path_buf()] })
 }
 
 /// The control channel's capability-scoped New Video Layer from File (`app.newVideoLayer`):
@@ -816,53 +1131,95 @@ pub fn new_video_layer_from_reader(
 ) -> Result<Value> {
     const CMD: &str = "app.newVideoLayer";
     let bad = |msg: &str| EngineError::BadParams { cmd: CMD.into(), msg: msg.into() };
-    let list = p.get("paths").and_then(Value::as_array).ok_or_else(|| bad("need `paths`, a list of frame file paths"))?;
-    if list.is_empty() {
-        return Err(bad("`paths` is empty"));
-    }
-    if list.len() > crate::timeline_cmds::MAX_DURATION {
-        return Err(bad(&format!("`paths` lists more than {} frames", crate::timeline_cmds::MAX_DURATION)));
-    }
-    let paths = list.iter().map(|v| v.as_str().filter(|s| !s.is_empty())).collect::<Option<Vec<&str>>>().ok_or_else(|| bad("every entry of `paths` must be a non-empty string"))?;
+    let request = FootageRequest::parse(CMD, p)?;
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
         Some(Value::String(n)) if !n.trim().is_empty() => Some(n.trim().to_string()),
         Some(_) => return Err(bad("`name` must be a non-empty string")),
     };
-    let fps = crate::timeline_cmds::fps_param(CMD, p)?;
-    let flag = |key: &str, default: bool| match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(&format!("`{key}` must be true or false"))),
-    };
-    let (center, fit) = (flag("center", true)?, flag("fit", false)?);
-    let limit_mb = match p.get("memoryLimitMB") {
+    let first = request.paths.first().map_or("", String::as_str);
+    let name = name.unwrap_or_else(|| std::path::Path::new(first).file_stem().and_then(|s| s.to_str()).unwrap_or("Video").to_string());
+    // A sequence says which frame each file is; `startFrame` names the first one's number instead.
+    let number = match p.get("startFrame") {
+        None | Some(Value::Null) if request.paths.len() > 1 => frame_number(first),
         None | Some(Value::Null) => None,
         Some(v) => Some(
-            v.as_u64()
-                .filter(|mb| (1..=MAX_FOOTAGE_LIMIT_MB).contains(mb))
-                .ok_or_else(|| bad(&format!("`memoryLimitMB` must be a whole number of MiB from 1 to {MAX_FOOTAGE_LIMIT_MB}")))?,
+            v.as_i64()
+                .filter(|n| (-photocraft_doc::MAX_START_NUMBER..=photocraft_doc::MAX_START_NUMBER).contains(n))
+                .ok_or_else(|| bad("`startFrame` must be the whole frame number of the first frame"))?,
         ),
     };
-    let canvas = s.active().ok_or(EngineError::NoDocument)?.doc.bounds();
-    let target = FootageTarget::of(s, limit_mb)?;
-    let opts = footage_import_options(s);
-    let mut builder = FootageBuilder::new(&target, paths.len());
-    for path in &paths {
-        let bytes = read(path).map_err(|e| EngineError::Other(format!("read `{path}`: {e}")))?;
-        builder.add_file(std::path::Path::new(path), path, &bytes, &opts)?;
+    let source = request.source();
+    let (footage, fps) = request.load(s, p, read)?;
+    insert_video_layer(s, footage, fps, &name, source, number)
+}
+
+/// The footage files an automation request names (`app.newVideoLayer`, `app.replaceFootage`).
+struct FootageRequest {
+    cmd: &'static str,
+    paths: Vec<String>,
+}
+
+impl FootageRequest {
+    fn parse(cmd: &'static str, p: &Value) -> Result<Self> {
+        let bad = |msg: &str| EngineError::BadParams { cmd: cmd.into(), msg: msg.into() };
+        let list = p.get("paths").and_then(Value::as_array).ok_or_else(|| bad("need `paths`, a list of frame file paths"))?;
+        if list.is_empty() {
+            return Err(bad("`paths` is empty"));
+        }
+        if list.len() > crate::timeline_cmds::MAX_DURATION {
+            return Err(bad(&format!("`paths` lists more than {} frames", crate::timeline_cmds::MAX_DURATION)));
+        }
+        let paths = list
+            .iter()
+            .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| bad("every entry of `paths` must be a non-empty string"))?;
+        Ok(Self { cmd, paths })
     }
-    let mut footage = builder.finish();
-    place_footage(&mut footage.frames, canvas, center, fit);
-    let first = std::path::Path::new(paths[0]);
-    // A sequence keeps its folder as the footage source (what Replace Footage and Reload Frame
-    // read), a single file itself.
-    let source = match (paths.len(), first.parent()) {
-        (n, Some(dir)) if n > 1 && !dir.as_os_str().is_empty() => dir.to_string_lossy().into_owned(),
-        _ => paths[0].to_string(),
-    };
-    let name = name.unwrap_or_else(|| first.file_stem().and_then(|s| s.to_str()).unwrap_or("Video").to_string());
-    insert_video_layer(s, footage, fps, &name, source)
+
+    fn flag(&self, p: &Value, key: &str, default: bool) -> Result<bool> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(EngineError::BadParams { cmd: self.cmd.into(), msg: format!("`{key}` must be true or false") }),
+        }
+    }
+
+    /// What the layer remembers as its footage: a sequence's folder (what Replace Footage and
+    /// Reload Frame read), a single file itself.
+    fn source(&self) -> String {
+        let first = self.paths.first().map_or("", String::as_str);
+        match std::path::Path::new(first).parent() {
+            Some(dir) if self.paths.len() > 1 && !dir.as_os_str().is_empty() => dir.to_string_lossy().into_owned(),
+            _ => first.to_string(),
+        }
+    }
+
+    /// Reads, decodes and places the frames as `p` says (`center`, `fit`, `memoryLimitMB`), with
+    /// the rate the caller named.
+    fn load(&self, s: &Session, p: &Value, read: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>) -> Result<(Footage, Option<f32>)> {
+        let fps = crate::timeline_cmds::fps_param(self.cmd, p)?;
+        let (center, fit) = (self.flag(p, "center", true)?, self.flag(p, "fit", false)?);
+        let limit_mb = match p.get("memoryLimitMB") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|mb| (1..=MAX_FOOTAGE_LIMIT_MB).contains(mb)).ok_or_else(|| EngineError::BadParams {
+                cmd: self.cmd.into(),
+                msg: format!("`memoryLimitMB` must be a whole number of MiB from 1 to {MAX_FOOTAGE_LIMIT_MB}"),
+            })?),
+        };
+        let canvas = s.active().ok_or(EngineError::NoDocument)?.doc.bounds();
+        let target = FootageTarget::of(s, limit_mb)?;
+        let opts = footage_import_options(s);
+        let mut builder = FootageBuilder::new(&target, self.paths.len());
+        for path in &self.paths {
+            let bytes = read(path).map_err(|e| EngineError::Other(format!("read `{path}`: {e}")))?;
+            builder.add_file(std::path::Path::new(path), path, &bytes, &opts)?;
+        }
+        let mut footage = builder.finish();
+        place_footage(&mut footage.frames, canvas, center, fit);
+        Ok((footage, fps))
+    }
 }
 
 /// Where `app.newVideoLayer` puts its footage, as Place does: `fit` scales every frame, keeping
@@ -900,27 +1257,151 @@ fn place_footage(frames: &mut [Surface], canvas: photocraft_geom::Rect, center: 
     }
 }
 
-fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = p
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EngineError::BadParams { cmd: "layer.videoLayers.replaceFootage".into(), msg: "need `path`".into() })?
-        .to_string();
-    let target = FootageTarget::of(s, None)?;
-    let frames = load_frames(&path, &target, &footage_import_options(s))?.frames;
-    edit_video(s, "Replace Footage", move |v, _| {
-        v.original_frames = Some(frames.clone());
-        v.frames = frames;
-        v.source = photocraft_doc::VideoSource::File { path: path.clone() };
-        Ok(())
-    })
+/// A video layer's painted pixels kept for new footage: each painted frame's changed pixels over
+/// the new frame at the same place in the clip. Returns the frames with the paint, and the painted
+/// frames `(kept, dropped)`; those past the new footage's end have nowhere to go.
+fn carry_paint(v: &VideoData, fresh: &[Surface]) -> (Vec<Surface>, Vec<usize>, Vec<usize>) {
+    let mut frames = fresh.to_vec();
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for (i, painted) in v.frames.iter().enumerate() {
+        let original = v.original_frames.as_ref().and_then(|o| o.get(i));
+        let blank = original.is_none().then(|| Surface::with_default(painted.format(), &painted.default_pixel()));
+        let Some(base) = original.or(blank.as_ref()) else { continue };
+        if same_tiles(painted, base) {
+            continue;
+        }
+        let Some(changed) = painted.changed_rect(base).filter(|r| !r.is_empty()) else { continue };
+        let Some(frame) = frames.get_mut(i) else {
+            dropped.push(i);
+            continue;
+        };
+        let n = painted.channels();
+        if base.channels() != n || frame.channels() != n {
+            dropped.push(i);
+            continue;
+        }
+        // In bands, so a whole-frame change never holds three full float copies.
+        let mut any = false;
+        let mut y = changed.y0;
+        while y < changed.y1 {
+            let band = photocraft_geom::Rect::new(changed.x0, y, changed.x1, y.saturating_add(photocraft_geom::TILE_SIZE).min(changed.y1));
+            let (new, old) = (painted.read_region(band), base.read_region(band));
+            let mut out = frame.read_region(band);
+            let mut touched = false;
+            for ((o, a), b) in out.chunks_exact_mut(n).zip(new.chunks_exact(n)).zip(old.chunks_exact(n)) {
+                if a != b {
+                    o.copy_from_slice(a);
+                    touched = true;
+                }
+            }
+            if touched {
+                frame.write_region(band, &out);
+                any = true;
+            }
+            y = band.y1;
+        }
+        if any {
+            kept.push(i);
+        }
+    }
+    (frames, kept, dropped)
 }
 
+/// Swaps the active (or `layer`'s) footage for `fresh`, keeping the layer, its place on the
+/// timeline and, with `keep_altered`, its painted frames.
+fn swap_footage(s: &mut Session, id: LayerId, fresh: Vec<Surface>, source: Option<String>, fps: Option<f32>, keep_altered: bool, label: &str) -> Result<Value> {
+    let n = fresh.len();
+    let (kept, dropped) = s.edit(label, |doc, _| {
+        store(doc);
+        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        let v = l.video.as_mut().ok_or_else(|| EngineError::Other("the layer is not a video layer".into()))?;
+        let (frames, kept, dropped) = if keep_altered {
+            carry_paint(v, &fresh)
+        } else {
+            (fresh.clone(), Vec::new(), crate::timeline_cmds::altered_frames(v))
+        };
+        v.frames = frames;
+        v.original_frames = Some(fresh);
+        v.share_unpainted_tiles();
+        if let Some(path) = source {
+            v.source = photocraft_doc::VideoSource::File { path };
+        }
+        if let Some(f) = fps {
+            v.fps = f;
+        }
+        let v = v.clone();
+        if let Some(t) = &mut doc.timeline {
+            if let Some(f) = fps {
+                t.fps = f;
+            }
+            let end = clip_end(&v, t.fps);
+            grow_duration(t, end);
+        }
+        sync(doc);
+        Ok((kept, dropped))
+    })?;
+    Ok(json!({"layer": id.0, "frames": n, "alteredKept": kept, "alteredDropped": dropped}))
+}
+
+fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "layer.videoLayers.replaceFootage";
+    let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "need `path`".into() })?.to_string();
+    let keep = match p.get("keepAltered") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(EngineError::BadParams { cmd: cmd.into(), msg: format!("`keepAltered` must be true or false, got {v}") }),
+    };
+    let files = footage_files(&path, sequence_param(cmd, p)?)?;
+    let id = s.active().and_then(|st| st.active_layer).ok_or(EngineError::NoDocument)?;
+    let target = FootageTarget::of(s, None)?;
+    let frames = load_frames(&files, &target, &footage_import_options(s))?.frames;
+    swap_footage(s, id, frames, Some(footage_source(&files, path)), None, keep, "Replace Footage")
+}
+
+/// The control channel's `app.replaceFootage {layer, paths, keepAltered?: true, fps?, center?,
+/// fit?, memoryLimitMB?}`: Replace Footage on a named video layer, its frame files read beneath
+/// the automation read roots like [`new_video_layer_from_reader`]'s. The layer keeps its id, name,
+/// place and clip timing. With `keepAltered` the pixels painted on each frame go onto the new
+/// footage's same frame. Replies `{layer, frames, alteredKept, alteredDropped}` (footage frames
+/// from 0).
+pub fn replace_footage_from_reader(
+    s: &mut Session,
+    p: &Value,
+    read: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+) -> Result<Value> {
+    const CMD: &str = "app.replaceFootage";
+    let bad = |msg: &str| EngineError::BadParams { cmd: CMD.into(), msg: msg.into() };
+    let id = p.get("layer").and_then(Value::as_u64).map(LayerId).ok_or_else(|| bad("need `layer`, a video layer's id"))?;
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    if doc.layer(id).ok_or(EngineError::NoLayer(id))?.video.is_none() {
+        return Err(bad(&format!("layer {} is not a video layer", id.0)));
+    }
+    let request = FootageRequest::parse(CMD, p)?;
+    let keep = request.flag(p, "keepAltered", true)?;
+    let source = request.source();
+    let (footage, fps) = request.load(s, p, read)?;
+    swap_footage(s, id, footage.frames, Some(source), fps, keep, "Replace Footage")
+}
+
+/// Interpret Footage: the rate the footage plays at. The clip is retimed from it to the timeline's
+/// rate, so 12 fps footage on a 24 fps timeline shows each frame twice. `retime: false` takes the
+/// retiming off again (one footage frame per timeline frame).
 fn interpret_footage(s: &mut Session, p: &Value) -> Result<Value> {
-    let fps = crate::timeline_cmds::fps_param("layer.videoLayers.interpretFootage", p)?;
+    let cmd = "layer.videoLayers.interpretFootage";
+    let fps = crate::timeline_cmds::fps_param(cmd, p)?;
+    let retime = match p.get("retime") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(EngineError::BadParams { cmd: cmd.into(), msg: format!("`retime` must be true or false, got {v}") }),
+    };
     edit_video(s, "Interpret Footage", move |v, _| {
         if let Some(f) = fps {
             v.fps = f;
+        }
+        if !retime {
+            v.interpret_fps = None;
+        } else if let Some(f) = fps {
+            v.interpret_fps = Some(f);
         }
         Ok(())
     })
@@ -944,7 +1425,10 @@ fn reload_frame(s: &mut Session, _p: &Value) -> Result<Value> {
     };
     // The footage path is stored in the document.
     let file = crate::doc_path::resolve(&path).map_err(|why| crate::doc_path::refusal("the footage", &path, why))?;
-    let frames = load_frames(&file.to_string_lossy(), &target, &footage_import_options(s))?.frames;
+    // A layer loaded from one numbered file of a sequence remembers that file.
+    let many = s.active().and_then(|st| st.doc.layer(st.active_layer?)?.video.as_ref().map(VideoData::len)).unwrap_or(1) > 1;
+    let files = footage_files(&file.to_string_lossy(), many)?;
+    let frames = load_frames(&files, &target, &footage_import_options(s))?.frames;
     edit_video(s, "Reload Frame", move |v, _| {
         v.original_frames = Some(frames.clone());
         v.frames = frames;
@@ -970,7 +1454,7 @@ fn frames_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
         .to_string();
     let target = FootageTarget::of(s, None)?;
     let fmt = target.fmt;
-    let frames = load_frames(&path, &target, &footage_import_options(s))?.frames;
+    let frames = load_frames(&footage_files(&path, false)?, &target, &footage_import_options(s))?.frames;
     let n = frames.len();
     s.edit("Video Frames to Layers", |doc, active| {
         let mut above = *active;
@@ -1031,6 +1515,80 @@ fn render_frames(t: Option<&Timeline>, p: &Value) -> Result<std::ops::Range<usiz
     Ok(frames)
 }
 
+/// How Render Video writes each frame.
+struct RenderFormat {
+    encode: photocraft_codecs::EncodeOptions,
+    /// The frames' bit depth when it isn't the document's.
+    sample: Option<photocraft_color::SampleType>,
+    /// Keep the transparency; off, the frames are composited over black.
+    alpha: bool,
+}
+
+impl RenderFormat {
+    /// `depth` (8 or 16 for PNG and TIFF, 16 = half or 32 = float for OpenEXR), `exrCompression`,
+    /// `quality` (JPEG) and `alpha`.
+    fn parse(format: &str, p: &Value) -> Result<Self> {
+        use photocraft_color::SampleType;
+        use photocraft_codecs::ExrCompression as C;
+        let bad = |msg: String| EngineError::BadParams { cmd: "file.export.renderVideo".into(), msg };
+        let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+        let mut encode = photocraft_codecs::EncodeOptions::default();
+        let exr = format.eq_ignore_ascii_case("exr");
+        let sample = match given("depth") {
+            None => None,
+            Some(v) => match (v.as_u64(), exr) {
+                (Some(16), true) => {
+                    encode.exr_half = true;
+                    Some(SampleType::F32)
+                }
+                (Some(32), true) => Some(SampleType::F32),
+                (Some(8), false) => Some(SampleType::U8),
+                (Some(16), false) => Some(SampleType::U16),
+                _ => {
+                    let allowed = if exr { "16 (half) or 32 (float)" } else { "8 or 16" };
+                    return Err(bad(format!("`depth` must be {allowed} for {format}, got {v}")));
+                }
+            },
+        };
+        if let Some(v) = given("exrCompression") {
+            encode.exr_compression = match v.as_str() {
+                Some("none") => C::None,
+                Some("rle") => C::Rle,
+                Some("zips") => C::Zip1,
+                Some("zip") => C::Zip16,
+                Some("piz") => C::Piz,
+                _ => return Err(bad(format!("`exrCompression` must be none, rle, zips, zip or piz, got {v}"))),
+            };
+        }
+        if let Some(v) = given("quality") {
+            let q = v.as_u64().filter(|q| (1..=100).contains(q)).ok_or_else(|| bad(format!("`quality` must be 1 to 100, got {v}")))?;
+            encode.jpeg_quality = u8::try_from(q).unwrap_or(100);
+        }
+        let alpha = match given("alpha") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| bad(format!("`alpha` must be true or false, got {v}")))?,
+        };
+        Ok(Self { encode, sample, alpha })
+    }
+
+    /// The document a frame is written from: itself, or its composite in the depth asked for.
+    fn frame(&self, doc: Document) -> Result<Document> {
+        if self.sample.is_none() && self.alpha {
+            return Ok(doc);
+        }
+        let own = doc.pixel_format();
+        let fmt = photocraft_color::PixelFormat::new(own.mode, self.sample.unwrap_or(own.sample), self.alpha);
+        let surface = photocraft_compose::flatten_to_surface(&doc, fmt, (!self.alpha).then_some([0.0; 3]));
+        let mut out = Document::new(doc.name.clone(), doc.size, fmt.mode, fmt.sample);
+        out.icc_profile = doc.icc_profile.clone();
+        out.resolution_dpi = doc.resolution_dpi;
+        let mut l = Layer::raster("Frame", fmt);
+        *crate::pixels_mut(&mut l)? = surface;
+        out.layers = vec![l];
+        Ok(out)
+    }
+}
+
 /// A rendered frame's file name: `pattern` with its last run of `#` replaced by `number`, padded
 /// with zeros to the run's length (`plate.####` → `plate.1009`), then `.{format}`. A pattern
 /// without `#` gets `_####` added.
@@ -1076,15 +1634,39 @@ pub fn render_video_with(
     if frames > crate::timeline_cmds::MAX_DURATION {
         return Err(EngineError::Other(format!("the timeline is {frames} frames; Render Video is limited to {} frames", crate::timeline_cmds::MAX_DURATION)));
     }
-    let number = |f: usize| base.timeline.as_ref().map_or(0, |t| t.number(f));
+    let bad = |msg: String| EngineError::BadParams { cmd: "file.export.renderVideo".into(), msg };
+    // The frames' own numbers, or counted from `startingNumber`.
+    let first_number = match p.get("startingNumber").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_i64().filter(|n| n.unsigned_abs() <= 1_000_000_000).ok_or_else(|| bad(format!("`startingNumber` must be a whole number, got {v}")))?),
+    };
+    let first_frame = range.start;
+    let number = |f: usize| match first_number {
+        Some(n) => n.saturating_add(i64::try_from(f - first_frame.min(f)).unwrap_or(0)),
+        None => base.timeline.as_ref().map_or(0, |t| t.number(f)),
+    };
+    let digits = match p.get("digits").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_u64().filter(|n| (1..=10).contains(n)).ok_or_else(|| bad(format!("`digits` must be 1 to 10, got {v}")))? as usize),
+    };
+    let frame_format = RenderFormat::parse(format, p)?;
     // Only the GIF delay reads the rate (frames come from the duration); rates under 1 fps are
     // valid timelines, so only an unusable loaded rate falls back to 30.
     let fps = base.timeline.as_ref().map(|t| t.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
     let stem = safe_stem(&base.name);
     // A `name` pattern is a file name, never a path: only its last component is used.
     let pattern = match p.get("name").and_then(Value::as_str).map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).trim()) {
-        Some(n) if !n.is_empty() && !n.chars().all(|c| c == '.') => n.to_string(),
+        Some(n) if !n.is_empty() && !n.chars().all(|c| c == '.') => n.replace("<name>", &stem),
         _ => format!("{stem}_####"),
+    };
+    // `digits` sets the padding whatever the pattern's own run of # says.
+    let pattern = match (digits, pattern.rfind('#')) {
+        (None, _) => pattern,
+        (Some(d), Some(last)) => {
+            let first = pattern[..=last].trim_end_matches('#').len();
+            format!("{}{}{}", &pattern[..first], "#".repeat(d), &pattern[last + 1..])
+        }
+        (Some(d), None) => format!("{pattern}_{}", "#".repeat(d)),
     };
     let fmt = base.pixel_format();
     let bounds = base.bounds();
@@ -1129,7 +1711,7 @@ pub fn render_video_with(
 
     // Image sequence.
     // PSD / PSB frames would embed the files linked smart objects name: not for a restricted session.
-    let opts = photocraft_io::ExportOptions { read_linked_files: s.authorize.is_none(), ..Default::default() };
+    let opts = photocraft_io::ExportOptions { read_linked_files: s.authorize.is_none(), encode: frame_format.encode.clone(), ..Default::default() };
     let mut files = Vec::new();
     for (done, f) in range.clone().enumerate() {
         let mut doc = base.clone();
@@ -1137,6 +1719,7 @@ pub fn render_video_with(
             t.current = f;
         }
         sync(&mut doc);
+        let doc = frame_format.frame(doc)?;
         let n = number(f);
         let path = frame_file_name(&pattern, n, format);
         let bytes = photocraft_io::export(&doc, format, &opts).map(|r| r.bytes).map_err(|e| EngineError::Other(format!("render frame {n}: {e}")))?;
@@ -1192,11 +1775,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("layer.videoLayers.reloadFrame", "Reload Frame", vl, active_video, |s, p| reload_frame(s, p)),
         spec!("file.import.videoFramesToLayers", "Video Frames to Layers…", &["File", "Import"], has_doc, |s, p| frames_to_layers(s, p)),
         CommandSpec {
+            id: "file.openImageSequence",
+            label: "Open Image Sequence…",
+            menu: &["File"],
+            shortcut: None,
+            params: r#"{"path":file (one of the numbered files, or their folder), "fps":number?} → {document, layer, frames}"#,
+            enabled: |_| Ok(()),
+            journal: false,
+            run: open_sequence,
+        },
+        CommandSpec {
             id: "file.export.renderVideo",
             label: "Render Video…",
             menu: &["File", "Export"],
             shortcut: None,
-            params: r#"{dir, format?:"png", range?:"workArea"|"all", from?:frameNumber, to?:frameNumber, name?:"plate.####"} → {frames, dir, first, last}"#,
+            params: r#"{dir, format?:"png", range?:"workArea"|"all", from?:frameNumber, to?:frameNumber, name?:"<name>.####", startingNumber?:int, digits?:1..10, depth?:8|16 (EXR: 16 half, 32 float), exrCompression?:"none|rle|zips|zip|piz", quality?:1..100, alpha?:true} → {frames, dir, first, last}"#,
             enabled: has_doc,
             journal: true,
             run: |s, p| render_video(s, p),
@@ -1204,5 +1797,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+#[cfg(test)]
+mod clip_tests;
 #[cfg(test)]
 mod tests;

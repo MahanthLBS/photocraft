@@ -175,6 +175,7 @@ pub use dialogs::palette;
 pub(crate) use dialogs::pattern_fill_ui;
 pub use dialogs::preset_group_prompt;
 pub use dialogs::rasterize_prompt;
+pub use dialogs::video_prompt;
 pub use dialogs::replace_prompt;
 use dialogs::rgb_histogram;
 pub use dialogs::screen_picker;
@@ -390,6 +391,11 @@ pub struct PhotocraftApp {
     /// A live stroke just committed with its own pixels: the canvas caches that showed it
     /// refresh only what it drew after the step they showed (`canvas::damage_since`).
     committed_stroke: Option<canvas::CommittedStroke>,
+    /// The document last shown with onion skin, and reduced frames for playback (`timeline_ui`).
+    onion_memo: timeline_ui::onion::Memo,
+    playback_cache: timeline_ui::onion::PlaybackCache,
+    /// The user chose Save a Flattened Copy: the save under way doesn't ask again.
+    flattening_save: bool,
     /// Whether the last retouching stroke's commit took the pixels its live stroke drew
     /// (`"fromLive"`) instead of rendering the stroke again (`retouch_ui::finish_stroke`).
     pub(crate) retouch_from_live: bool,

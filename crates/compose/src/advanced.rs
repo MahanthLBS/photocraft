@@ -104,7 +104,7 @@ pub fn is_background(l: &Layer) -> bool {
 pub(crate) fn deep_target(cx: &Ctx, rect: Rect) -> Buffer {
     let Some(doc) = cx.doc else { return Buffer::transparent(rect) };
     let mut b = crate::multichannel::backdrop(doc, rect);
-    if let Some(bg) = doc.layers.first().filter(|l| l.visible && is_background(l)) {
+    if let Some(bg) = doc.layers.first().filter(|l| l.shown() && is_background(l)) {
         composite_layer(bg, &[], &mut b, cx, None, Scope::ROOT);
     }
     b
@@ -125,7 +125,7 @@ pub(crate) fn knockout_target<'b>(layer: &Layer, floor: Option<&'b Buffer>, rect
 /// Whether `layers` holds a visible unclipped shallow knockout (its stack then keeps a copy of
 /// its starting backdrop).
 pub(crate) fn needs_floor(layers: &[Layer]) -> bool {
-    layers.iter().any(|l| l.visible && !l.clipped && l.advanced.knockout == Knockout::Shallow)
+    layers.iter().any(|l| l.shown() && !l.clipped && l.advanced.knockout == Knockout::Shallow)
 }
 
 /// The shape a layer knocks out over `rect` (row-major): its content's alpha with its masks;
@@ -199,8 +199,8 @@ pub(crate) fn knockout(layer: &Layer, backdrop: &mut Buffer, target: &Buffer, cl
 /// isolated group, so a clipped layer's knockout (shallow or deep) stops at the bottom of the
 /// clipping group: the base's content.
 pub(crate) fn composite_clipped(clipped: &[Layer], base: &mut Buffer, cx: &Ctx) {
-    let floor = clipped.iter().any(|c| c.visible && c.advanced.knockout != Knockout::None).then(|| base.clone());
-    for c in clipped.iter().filter(|c| c.visible) {
+    let floor = clipped.iter().any(|c| c.shown() && c.advanced.knockout != Knockout::None).then(|| base.clone());
+    for c in clipped.iter().filter(|c| c.shown()) {
         match &floor {
             Some(f) if c.advanced.knockout != Knockout::None => knockout(c, base, f, true, cx, |b| composite_atop(c, b, cx)),
             _ => composite_atop(c, base, cx),
@@ -211,7 +211,7 @@ pub(crate) fn composite_clipped(clipped: &[Layer], base: &mut Buffer, cx: &Ctx) 
 /// Whether `layer`'s clipped layers blend one by one (Blend Clipped Layers as Group off).
 /// Adjustment layers keep the grouped path (they have no pixels of their own to clip to).
 pub(crate) fn clips_individually(layer: &Layer, clipped: &[Layer]) -> bool {
-    !layer.advanced.blend_clipped && !matches!(layer.content, LayerContent::Adjustment(_)) && clipped.iter().any(|c| c.visible)
+    !layer.advanced.blend_clipped && !matches!(layer.content, LayerContent::Adjustment(_)) && clipped.iter().any(|c| c.shown())
 }
 
 /// Blend Clipped Layers as Group off: the base alone (with its knockout `ko`), then each visible
@@ -221,7 +221,7 @@ pub(crate) fn clips_individually(layer: &Layer, clipped: &[Layer]) -> bool {
 pub(crate) fn composite_clipped_individually(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx, ko: Option<&Buffer>, scope: Scope) {
     let rect = backdrop.rect;
     let n = backdrop.px.len();
-    let floor = clipped.iter().any(|c| c.visible && c.advanced.knockout == Knockout::Shallow).then(|| backdrop.clone());
+    let floor = clipped.iter().any(|c| c.shown() && c.advanced.knockout == Knockout::Shallow).then(|| backdrop.clone());
     composite_layer(layer, &[], backdrop, cx, ko, scope);
     let op = layer.opacity.clamp(0.0, 1.0);
     let clip: Vec<f32> = match render_content(layer, rect, cx) {
@@ -236,7 +236,7 @@ pub(crate) fn composite_clipped_individually(layer: &Layer, clipped: &[Layer], b
     if clip.len() != n {
         return;
     }
-    for c in clipped.iter().filter(|c| c.visible) {
+    for c in clipped.iter().filter(|c| c.shown()) {
         let before = backdrop.clone();
         let t = knockout_target(c, floor.as_ref(), rect, cx, Scope { root: false, ..scope });
         composite_layer(c, &[], backdrop, cx, t.as_deref(), scope);

@@ -223,6 +223,7 @@ fn wraps(id: &str) -> bool {
     matches!(
         id,
         "file.openAs"
+            | "file.openImageSequence"
             | "file.openAsSmartObject"
             | "file.openExrParts"
             | "file.saveACopy"

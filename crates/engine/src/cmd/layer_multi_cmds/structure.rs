@@ -152,21 +152,38 @@ pub fn group_layers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "layer": gid.0 }))
 }
 
-pub(super) fn merge_layers(s: &mut Session) -> Result<Value> {
+pub(super) fn merge_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let sel = selected(s);
+    let video = p.get("videoLayers").cloned().unwrap_or(Value::Null);
     if sel.len() < 2 {
         // ⌘E on a lone group is Photoshop's Merge Group (#3832); on a layer, Merge Down.
         if let Some(&id) = sel.first()
             && s.active().and_then(|d| d.doc.layer(id)).is_some_and(|l| matches!(l.content, LayerContent::Group(_)))
         {
-            return s.execute("layer.mergeGroup", json!({ "layer": id.0 }));
+            return s.execute("layer.mergeGroup", json!({ "layer": id.0, "videoLayers": video }));
         }
-        return s.execute("layer.mergeDown", json!({}));
+        return s.execute("layer.mergeDown", json!({ "videoLayers": video }));
     }
+    crate::video_merge::check(s, "layer.mergeLayers", p)?;
     let mid = s.edit("Merge Layers", |doc, active| {
         let ids = top_level(doc, &sel);
         let lowest_id = *ids.first().ok_or_else(|| EngineError::Other("Merge Layers needs two or more layers".into()))?;
         let is_background = doc.is_background(lowest_id);
+
+        // A video layer lowest: the others go into its frames. It keeps its own id and name, at
+        // the top layer's place.
+        let shown: Vec<LayerId> = ids.iter().copied().filter(|id| doc.layer(*id).is_some_and(|l| l.visible)).collect();
+        if let Some(lowest) = shown.first().and_then(|id| doc.layer(*id)).filter(|l| l.video.is_some()).cloned() {
+            let uppers: Vec<Layer> = shown.iter().skip(1).filter_map(|id| doc.layer(*id)).cloned().collect();
+            let merged = crate::video_merge::bake(doc, &lowest, &uppers)?;
+            let top_id = *ids.last().ok_or_else(|| EngineError::Other("Merge Layers needs two or more layers".into()))?;
+            for id in &ids[..ids.len() - 1] {
+                doc.remove(*id);
+            }
+            *doc.layer_mut(top_id).ok_or(EngineError::NoLayer(top_id))? = merged;
+            *active = Some(lowest.id);
+            return Ok(lowest.id);
+        }
 
         let mut solo = doc.clone();
         solo.layers = ids.iter().filter_map(|id| doc.layer(*id)).filter(|l| l.visible).cloned().collect();

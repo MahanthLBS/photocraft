@@ -82,7 +82,7 @@ pub struct PlaceJob {
 }
 
 /// The job command of a background save.
-pub const SAVE_JOB: &str = "file.save";
+pub use photocraft_engine::jobs::SAVE_JOB;
 
 /// A save worker's state, shared between the worker and the UI. Whether it may still be
 /// cancelled is its job's ([`JobCtx::commit`]), so every cancel path agrees.

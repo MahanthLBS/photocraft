@@ -32,6 +32,10 @@ pub const MIN_NAME_W: f32 = 64.0;
 pub enum Indicator {
     /// An adjustment PhotoCraft keeps as imported but cannot render (#6541).
     Unsupported,
+    /// A video layer showing its original footage (Show Altered Video is off).
+    Original,
+    /// A still layer the playhead is outside the frames of.
+    OffFrame,
     Lock,
     FxTriangle,
     Fx,
@@ -82,10 +86,18 @@ pub fn unsupported_key(l: &Layer) -> Option<&str> {
     }
 }
 
+/// Whether `l` is a video layer showing its original footage instead of its painted frames.
+pub fn shows_original(l: &Layer) -> bool {
+    l.video.as_ref().is_some_and(|v| !v.show_altered && v.original_frames.is_some())
+}
+
 /// Width the always-shown indicators of `l` take at the row's right (blend label excluded).
 pub fn reserved_width(l: &Layer) -> f32 {
     let mut w = RIGHT_PAD;
     if unsupported_key(l).is_some() {
+        w += ICON_W + GAP;
+    }
+    if shows_original(l) || l.off_frame {
         w += ICON_W + GAP;
     }
     if l.locks.any() {
@@ -163,6 +175,11 @@ pub fn indicators(
     if unsupported.is_some() {
         items.push((Indicator::Unsupported, ICON_W));
     }
+    if shows_original(l) {
+        items.push((Indicator::Original, ICON_W));
+    } else if l.off_frame {
+        items.push((Indicator::OffFrame, ICON_W));
+    }
     if locked {
         items.push((Indicator::Lock, ICON_W));
     }
@@ -191,6 +208,15 @@ pub fn indicators(
                 let key = unsupported.unwrap_or_default();
                 let tip = crate::i18n::fmt(tl!("Not rendered: this adjustment ({key}) is kept as imported."), &[("key", key)]);
                 ui.interact(r, ui.scope_id().with(("row-unsupported", l.id.0)), Sense::hover()).on_hover_text(tip);
+            }
+            Indicator::Original => {
+                icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "eye-off", 12.0, t.warning);
+                ui.interact(r, ui.scope_id().with(("row-original", l.id.0)), Sense::hover())
+                    .on_hover_text(tl!("Showing the original footage: Layer > Video Layers > Show Altered Video shows the painted frames"));
+            }
+            Indicator::OffFrame => {
+                icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "eye-off", 12.0, t.text_faint);
+                ui.interact(r, ui.scope_id().with(("row-off-frame", l.id.0)), Sense::hover()).on_hover_text(tl!("Not shown on this frame"));
             }
             Indicator::Lock => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "lock", 12.0, t.text_faint),
             Indicator::Link => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link-2", 12.0, t.text_faint),

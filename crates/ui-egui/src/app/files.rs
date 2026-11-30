@@ -229,14 +229,18 @@ impl PhotocraftApp {
         let ext = st.path.as_deref().and_then(|p| std::path::Path::new(p).extension()).map(|e| e.to_string_lossy().to_ascii_lowercase());
         // An OpenRaster file only when it holds the whole document (#3806): else PSD is offered.
         let holds_ora = st.path.as_deref().is_some_and(|p| photocraft_engine::file_cmds::holds_at(&st.doc, p));
+        let animated = st.doc.has_animation();
         // A JPEG whose lone layer has transparency it can't keep is offered as a PNG, as
         // Photoshop's Save does once pixels are deleted (#2223).
         let transparent_jpeg = ext.as_deref().and_then(photocraft_codecs::from_extension) == Some(photocraft_codecs::Format::Jpeg)
             && plain_raster(&st.doc).is_some_and(|l| !crate::opaque_layer(&st.doc, l));
+        // Only the native format keeps a timeline and every frame of the video layers.
         let writable = ext.is_some_and(|e| {
-            matches!(e.as_str(), photocraft_format::EXTENSION | "psd" | "psb" | "tif" | "tiff")
-                || (e == "ora" && holds_ora)
-                || (flat && photocraft_codecs::from_extension(&e).is_some_and(|f| f.caps().write))
+            e == photocraft_format::EXTENSION
+                || (!animated
+                    && (matches!(e.as_str(), "psd" | "psb" | "tif" | "tiff")
+                        || (e == "ora" && holds_ora)
+                        || (flat && photocraft_codecs::from_extension(&e).is_some_and(|f| f.caps().write))))
         });
         let suggested = match &st.path {
             Some(p) if transparent_jpeg => std::path::Path::new(p).with_extension("png").to_string_lossy().into_owned(),
@@ -244,6 +248,7 @@ impl PhotocraftApp {
             p => {
                 let source = p.as_deref().unwrap_or(&st.doc.name);
                 let ext = match photocraft_engine::file_cmds::extension(source).as_deref() {
+                    _ if animated => "pcraft",
                     Some("pdn") => "pcraft",
                     Some("kra" | "krz") => "ora",
                     _ => "psd",
@@ -276,6 +281,9 @@ impl PhotocraftApp {
     pub(crate) fn save_to(&mut self, path: String, choices: FormatChoices) -> Result<Value, String> {
         if self.smart_svg.modal_open() {
             return Err("Answer Edit SVG Contents before starting a save".into());
+        }
+        if let Some(r) = crate::video_prompt::intercept_save(self, &path, choices) {
+            return r;
         }
         // An RGB Targa asks for its bits per pixel, a DDS texture for its compression, and a JPEG
         // for its quality and format, unless the caller chose them; the save continues from the
@@ -313,6 +321,9 @@ impl PhotocraftApp {
         if self.save_options_open() {
             return Err(SAVE_OPTIONS_OPEN.into());
         }
+        if let Some(r) = crate::video_prompt::intercept_save(self, &path, choices) {
+            return r;
+        }
         let r = self.write_save(path, None, choices)?;
         // JPEG Options are recorded only where they change something
         // ([`jpeg_options_ui::plain_save_step`]); the Targa and DDS answers as given.
@@ -320,6 +331,27 @@ impl PhotocraftApp {
         FormatChoices { jpeg: None, ..choices }.record(&mut step);
         self.session.journal.push(("file.save".into(), step));
         Ok(r)
+    }
+
+    /// Save as .pcraft, the answer to a save that would lose the timeline: beside the file asked
+    /// for, unless a file has that name already; then the save dialog asks for one.
+    pub(crate) fn save_native_instead(&mut self, path: &str) -> Result<Value, String> {
+        let native = std::path::Path::new(path).with_extension(photocraft_format::EXTENSION).to_string_lossy().into_owned();
+        let own = self.session.active().and_then(|st| st.path.as_deref().map(|p| p == native)).unwrap_or(false);
+        if own || self.services.file_stamp.as_ref().is_none_or(|stamp| stamp(&native).is_none()) {
+            return self.save_to(native, FormatChoices::default());
+        }
+        let doc = self.session.active().ok_or("no document")?.doc.id;
+        self.pick_save(&native, move |app, path| app.with_document(doc, |app| app.save_to(path, FormatChoices::default())))
+    }
+
+    /// Save a Flattened Copy, the other answer: the file gets the current frame, and the document
+    /// keeps its own file and its unsaved changes.
+    pub(crate) fn save_flattened_copy(&mut self, path: String, choices: FormatChoices) -> Result<Value, String> {
+        self.flattening_save = true;
+        let r = self.save_to(path, choices);
+        self.flattening_save = false;
+        r
     }
 
     /// File › Save over the flat file the document came from, which still holds it
@@ -550,6 +582,10 @@ impl PhotocraftApp {
         // An OpenRaster file that can't hold everything (adjustment layers, styles…) is a copy too,
         // so the editable document isn't marked saved after losing them (#3806).
         let st = self.session.active().ok_or("no document")?;
+        // No format but .pcraft keeps a timeline: the document isn't saved by losing it.
+        if crate::video_prompt::loses_frames(&st.doc, path) {
+            return Ok(true);
+        }
         let tiff = |p: &str| matches!(photocraft_engine::file_cmds::extension(p).as_deref(), Some("tif" | "tiff"));
         let holds = photocraft_engine::file_cmds::holds_at(&st.doc, path) || tiff(path);
         let lives_layered = st.path.as_deref().is_some_and(|p| photocraft_engine::file_cmds::saves_in_place(p) || tiff(p));
@@ -674,8 +710,11 @@ impl PhotocraftApp {
                     && arm
                 {
                     st.saved_to(path.to_string());
-                    // The job locked the document, but record the revision that was written.
-                    st.saved_revision = revision;
+                    // The job locked the document, but record the revision that was written. A
+                    // playhead that moved meanwhile (Play) changed nothing the file holds.
+                    if !st.only_playhead_moved_since(revision) {
+                        st.saved_revision = revision;
+                    }
                     app.remember_stamp(doc, path);
                     // History Options › Automatically Create New Snapshot When Saving (#2966).
                     photocraft_engine::history_options_cmds::snapshot_on_save(&mut app.session);

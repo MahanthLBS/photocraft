@@ -8,13 +8,16 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
     }
 }
 
-/// A long plate takes minutes to decode: `app.newVideoLayer` gets the long reply deadline, so the
-/// caller gets the reply instead of a timeout while the load completes; other methods keep 60 s.
+/// A long plate takes minutes to decode, and to save to a network share: these get the long reply
+/// deadline, so the caller gets the reply instead of a timeout while the work completes; other
+/// methods keep 60 s.
 #[test]
-fn footage_imports_get_the_long_reply_deadline() {
-    assert_eq!(super::reply_deadline("app.newVideoLayer"), super::FOOTAGE_REPLY_DEADLINE);
+fn footage_imports_and_saves_get_the_long_reply_deadline() {
+    for method in ["app.newVideoLayer", "app.replaceFootage", "app.save"] {
+        assert_eq!(super::reply_deadline(method), super::FOOTAGE_REPLY_DEADLINE, "{method}");
+    }
     assert!(super::FOOTAGE_REPLY_DEADLINE > super::REPLY_DEADLINE);
-    for method in ["app.save", "app.open", "engine.execute", "ui.inspect"] {
+    for method in ["app.open", "engine.execute", "ui.inspect"] {
         assert_eq!(super::reply_deadline(method), super::REPLY_DEADLINE, "{method}");
     }
 }

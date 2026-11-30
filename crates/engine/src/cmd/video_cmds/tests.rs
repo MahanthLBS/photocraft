@@ -597,7 +597,7 @@ fn tga_sequence_frames_keep_their_transparency() {
     write_tga(&format!("{dir}/f01.tga"));
     write_tga(&format!("{dir}/f02.tga"));
     let frames = load_frames(
-        &dir,
+        &footage_files(&dir, false).unwrap(),
         &FootageTarget::raw(photocraft_color::PixelFormat::new(photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8, true)),
         &photocraft_io::ImportOptions::default(),
     )
@@ -965,7 +965,8 @@ fn video_edits_keep_a_narrowed_work_area() {
     for (cmd, params) in [
         ("layer.videoLayers.showAlteredVideo", json!({})),
         ("layer.videoLayers.restoreFrame", json!({})),
-        ("layer.videoLayers.interpretFootage", json!({"fps": 24})),
+        // The timeline's own rate: no retiming, so the clip keeps its length.
+        ("layer.videoLayers.interpretFootage", json!({"fps": 30})),
     ] {
         let mut s = session();
         s.execute("timeline.create", json!({"duration": 30, "fps": 30})).unwrap();

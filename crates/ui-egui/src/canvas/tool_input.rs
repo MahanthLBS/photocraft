@@ -483,6 +483,15 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
 
 /// Dispatches a tool event through preflight, pre-tool overlays, and tool handlers within an explicit view context.
 pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
+    // A press on the canvas stops playback, as in Photoshop: the gesture is on the frame it shows.
+    if matches!(ev, ToolEvent::Down { .. }) {
+        app.ui.timeline.playing = false;
+    }
+    dispatch_tool_event(app, ev, mods, view);
+    crate::timeline_ui::pin_playhead(app);
+}
+
+fn dispatch_tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
     if consumes_cancelled_vector_event(app, ev) {
         return;
     }
@@ -804,6 +813,12 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
 /// a hidden target in the status bar. True when the press is refused.
 fn press_refused(app: &mut PhotocraftApp, tool: Tool) -> bool {
     let hidden = hidden_target(app, tool);
+    // A video layer showing its original footage, or not showing a frame at all: nothing would
+    // keep the paint, so every tool says so rather than drawing a stroke that disappears.
+    if let Some(why) = hidden.filter(|why| *why != photocraft_engine::hidden_target::HIDDEN) {
+        crate::brush_refusal::prompt(app, tl!(why));
+        return true;
+    }
     if let Some(message) = crate::brush_refusal::alert(app, tool, hidden.is_some()) {
         crate::brush_refusal::prompt(app, &message);
         return true;

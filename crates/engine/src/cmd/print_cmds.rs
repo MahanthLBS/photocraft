@@ -820,7 +820,7 @@ fn print_image(doc: &Document, p: &Value, cmd: &str) -> Result<(PrintImage, Valu
             if gray { buf.px.iter().map(|p| to8(p[0])).collect() } else { buf.px.iter().flat_map(|p| [to8(p[0]), to8(p[1]), to8(p[2])]).collect() };
         return Ok((PrintImage { width: d.size.width, height: d.size.height, channels: if gray { 1 } else { 3 }, data, icc }, info));
     }
-    t.execute("layer.flattenImage", json!({}))?;
+    t.execute("layer.flattenImage", json!({"videoLayers": crate::video_merge::CURRENT_FRAME}))?;
     let d = &t.active().ok_or(EngineError::NoDocument)?.doc;
     let fmt = d.pixel_format();
     let k = fmt.mode.color_channels();

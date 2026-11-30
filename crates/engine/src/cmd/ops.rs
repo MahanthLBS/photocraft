@@ -167,6 +167,11 @@ pub(crate) fn translate_layer(doc: &Document, l: &mut Layer, dx: i32, dy: i32) {
     {
         m.surface = translate_surface(&m.surface, dx, dy);
     }
+    // Every frame of a video layer moves, not just the one it shows.
+    if let Some(v) = &mut l.video {
+        // Shifting a surface can't fail.
+        let _ = crate::video_cmds::map_frames(v, |s| Ok(translate_surface(s, dx, dy)));
+    }
     match &mut l.content {
         LayerContent::Raster(s) => *s = translate_surface(s, dx, dy),
         LayerContent::Text(t) => {

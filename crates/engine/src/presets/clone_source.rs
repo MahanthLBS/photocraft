@@ -37,11 +37,32 @@ pub struct CloneSource {
     /// by the same factor.
     #[serde(default)]
     pub linked: bool,
+    /// The timeline frame the source was set on (⌥-click).
+    #[serde(default)]
+    pub frame: Option<usize>,
+    /// Sample this many frames after (negative: before) the one being painted.
+    #[serde(default)]
+    pub frame_offset: i64,
+    /// Always sample `frame`, whichever frame is painted.
+    #[serde(default)]
+    pub lock_frame: bool,
 }
 
 impl Default for CloneSource {
     fn default() -> Self {
-        CloneSource { source: None, anchor: None, layer: None, scale: [100.0, 100.0], rotation: 0.0, flip_h: false, flip_v: false, linked: false }
+        CloneSource {
+            source: None,
+            anchor: None,
+            layer: None,
+            scale: [100.0, 100.0],
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            linked: false,
+            frame: None,
+            frame_offset: 0,
+            lock_frame: false,
+        }
     }
 }
 
@@ -61,8 +82,25 @@ impl CloneSource {
         json!({
             "index": i, "source": self.source, "anchor": self.anchor, "offset": self.offset(), "layer": self.layer,
             "width": self.scale[0], "height": self.scale[1], "linked": self.linked, "rotation": self.rotation, "flipH": self.flip_h, "flipV": self.flip_v,
+            "frame": self.frame, "frameOffset": self.frame_offset, "lockFrame": self.lock_frame,
         })
     }
+}
+
+/// The timeline frame the active slot samples when it isn't the current one: the locked frame, or
+/// the current one moved by the frame offset, kept inside the timeline.
+pub fn source_frame(s: &Session) -> Option<usize> {
+    let t = s.active()?.doc.timeline.as_ref()?;
+    let slot = s.presets.clone.active();
+    let last = t.duration.saturating_sub(1);
+    let frame = match slot.frame.filter(|_| slot.lock_frame) {
+        Some(f) => f.min(last),
+        None => {
+            let current = i64::try_from(t.current).unwrap_or(i64::MAX);
+            usize::try_from(current.saturating_add(slot.frame_offset).max(0)).unwrap_or(last).min(last)
+        }
+    };
+    (frame != t.current).then_some(frame)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,12 +337,39 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cloneSource.set";
     let i = index(s, p, CMD)?;
     let active_layer = s.active().and_then(|d| d.active_layer).map(|l| l.0);
+    let here = s.active().and_then(|d| d.doc.timeline.as_ref()).map(|t| t.current);
+    let frame_offset = match p.get("frameOffset").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_i64().filter(|n| n.unsigned_abs() <= 1_000_000).ok_or_else(|| bad(CMD, format!("`frameOffset` must be a whole number of frames, got {v}")))?),
+    };
+    let lock_frame = match p.get("lockFrame").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(CMD, format!("`lockFrame` must be true or false, got {v}")))?),
+    };
+    let frame = match p.get("frame").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_u64().and_then(|f| usize::try_from(f).ok()).ok_or_else(|| bad(CMD, format!("`frame` must be a timeline frame from 0, got {v}")))?),
+    };
     let slot = &mut s.presets.clone.slots[i];
+    if let Some(n) = frame_offset {
+        slot.frame_offset = n;
+    }
+    if let Some(b) = lock_frame {
+        slot.lock_frame = b;
+        // Locked before any source was set: the frame it is locked on.
+        if b && slot.frame.is_none() {
+            slot.frame = here;
+        }
+    }
     if let Some((x, y)) = pt(p, "source") {
         // A new sample point re-pairs with the next stroke.
         slot.source = Some([x, y]);
         slot.anchor = None;
         slot.layer = p.get("layer").and_then(Value::as_u64).or(active_layer);
+        slot.frame = here;
+    }
+    if frame.is_some() {
+        slot.frame = frame;
     }
     if let Some((dx, dy)) = pt(p, "offset") {
         // Offset X/Y fields: keep the anchor (or the source as anchor) and move the source.
@@ -397,7 +462,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Clone Sources",
             menu: &[],
             shortcut: None,
-            params: "{} → {active,sources:[{index,source,anchor,offset,layer,width,height,linked,rotation,flipH,flipV}],overlay}",
+            params: "{} → {active,sources:[{index,source,anchor,offset,layer,width,height,linked,rotation,flipH,flipV,frame,frameOffset,lockFrame}],overlay}",
             enabled: always,
             run: list,
             journal: false,
@@ -417,7 +482,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Set Clone Source",
             menu: &[],
             shortcut: None,
-            params: r##"{"index":0..4?=active,"source":[x,y]? (⌥-click; re-pairs with the next stroke),"offset":[dx,dy]?,"width":%?,"height":%?|"scale":[w%,h%]?,"linked":bool? (W/H link: a lone width or height scales the other by the same factor),"rotation":deg?,"flipH":bool?,"flipV":bool?,"layer":id?,"clear":bool?,"select":bool=true}"##,
+            params: r##"{"index":0..4?=active,"source":[x,y]? (⌥-click; re-pairs with the next stroke),"offset":[dx,dy]?,"width":%?,"height":%?|"scale":[w%,h%]?,"linked":bool? (W/H link: a lone width or height scales the other by the same factor),"rotation":deg?,"flipH":bool?,"flipV":bool?,"layer":id?,"frameOffset":frames? (sample that many frames after the one painted; negative: before),"lockFrame":bool? (always sample the frame the source was set on),"frame":timelineFrame? (that frame, from 0; default the current one when `source` is set),"clear":bool?,"select":bool=true}"##,
             enabled: always,
             run: set,
             journal: true,

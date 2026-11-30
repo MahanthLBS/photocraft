@@ -161,7 +161,7 @@ impl<'a> Ctx<'a> {
 
 pub(crate) fn prepare_tones(layers: &[Layer], depth: u32) -> Vec<(&photocraft_doc::Adjustment, std::sync::OnceLock<[Vec<f32>; 4]>)> {
     let mut out = Vec::new();
-    for layer in layers.iter().filter(|l| l.visible) {
+    for layer in layers.iter().filter(|l| l.shown()) {
         if out.len() == 16 {
             break;
         }
@@ -206,10 +206,10 @@ pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out
     let mut base_visible = true;
     for l in layers {
         if !l.clipped {
-            base_visible = l.visible;
+            base_visible = l.shown();
         }
         // A clipping group is drawn only when its base is.
-        if !l.visible || !base_visible {
+        if !l.shown() || !base_visible {
             continue;
         }
         if effects::has_effects(l) && !empty_in(l, rect) {

@@ -335,7 +335,7 @@ fn export_document(doc: &Document, f: &Map<String, Value>, max_side: Option<u32>
     }
     let fmt = s_fmt(f);
     if !f.get("transparency").and_then(Value::as_bool).unwrap_or(true) || fmt == "jpg" {
-        session.execute("layer.flattenImage", json!({})).map_err(|e| e.to_string())?;
+        session.execute("layer.flattenImage", json!({"videoLayers": photocraft_engine::video_merge::CURRENT_FRAME})).map_err(|e| e.to_string())?;
     }
     session.active().map(|d| (*d.doc).clone()).ok_or_else(|| "export failed".into())
 }

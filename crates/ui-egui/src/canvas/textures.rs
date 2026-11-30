@@ -139,6 +139,13 @@ pub(crate) fn ensure_texture_in_view(
         bounds = preview_bounds(committed.size(), preview.size, k);
         (doc, preview_key, reduced) = (preview, key, k > 1);
     }
+    // Playback at a reduced resolution: the frame's reduced copy.
+    let k = crate::timeline_ui::onion::playback_factor(app, idx);
+    if k > 1 && !reduced {
+        doc = crate::timeline_ui::onion::reduced(app, idx, &doc, k);
+        preview_key ^= (1 << 43) | u64::from(k);
+        reduced = true;
+    }
     // Detail textures and partial redraws work in the document's own pixels.
     let reduced = reduced || bounds != committed;
     let view = view.filter(|_| !reduced);
@@ -330,9 +337,11 @@ pub(crate) fn damage_since(
 ) -> Option<DRect> {
     // A brush stroke committed with the pixels its live preview already showed: only the steps
     // this cache hadn't shown yet (usually nothing), not the stroke's whole bounding box.
+    // Only a cache drawn at the stroke's own start: while the stroke was live, a cache drawn since
+    // the playhead moved would hold another frame's pixels under it.
     if seen.0 + 1 == now.0
         && let Some(st) = app.session.documents().get(idx)
-        && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0)
+        && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0 && c.from == seen.0)
         && let Some(r) = c.since(seen.1 ^ display_key)
     {
         let r = if c.relayout.is_empty() {
@@ -448,7 +457,7 @@ pub(crate) fn shown_as_document(app: &mut PhotocraftApp, doc: photocraft_doc::Do
     let outputs: Vec<u32> = app.canvases.keys().filter(|k| k.0 == doc).map(|k| k.1).collect();
     for out in outputs {
         let (display, key) = canvas_display(app, &d, (out != 0 && out != GPU_OUTPUT).then_some(out));
-        let gpu_key = texture_key(display.as_deref());
+        let gpu_key = texture_key(app, doc, display.as_deref());
         let Some(c) = app.canvases.get_mut(&(doc, out)) else { continue };
         if was_preview(c.preview_key ^ gpu_key) {
             c.preview_key = gpu_key;
@@ -495,7 +504,7 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     // viewport. Refresh the affected document region while Pattern Preview is enabled.
     let blend_visible = if app.ui.view.pattern_preview { doc.bounds() } else { visible };
     // The texture is shared by every display: only what it stores counts, not the monitor.
-    let display_key = texture_key(display.as_deref());
+    let display_key = texture_key(app, id, display.as_deref());
     let seen = app.canvases.get(&(id, GPU_OUTPUT)).map(|c| (c.revision, c.preview_key));
     let damage_start = crate::gpu_canvas::now_ms();
     let mut damage = seen.and_then(|seen| damage_since(app, idx, seen, (revision, raw_key), display_key, last_damage));

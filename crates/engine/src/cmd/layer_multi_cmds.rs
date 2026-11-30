@@ -151,7 +151,15 @@ pub fn specs() -> Vec<CommandSpec> {
             can_link,
             link_layers
         ),
-        spec!("layer.mergeLayers", "Merge Layers", &["Layer"], Some("Cmd+E"), "{} (one layer selected: Merge Down)", has_layer, |s, _| merge_layers(s)),
+        spec!(
+            "layer.mergeLayers",
+            "Merge Layers",
+            &["Layer"],
+            Some("Cmd+E"),
+            r##"{"videoLayers":"currentFrame"?} (one layer selected: Merge Down, as it says). A video layer lowest takes the others into its frames; any other merge of a video layer keeps only its current frame and needs "videoLayers""##,
+            has_layer,
+            merge_layers
+        ),
         spec!(
             "layer.new.groupFromLayers",
             "Group from Layers…",

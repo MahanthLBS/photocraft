@@ -436,7 +436,7 @@ fn lens_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let r = crate::file_cmds::process_files(s, &inputs, &output, &format, crate::file_cmds::SaveOpts::from_params(s, p, LENS_BATCH)?, "", &|scratch| {
         if scratch.active().is_some_and(|d| d.doc.layers.len() > 1) {
-            scratch.execute("layer.flattenImage", json!({}))?;
+            scratch.execute("layer.flattenImage", json!({"videoLayers": crate::video_merge::CURRENT_FRAME}))?;
         }
         scratch.execute(LENS, params.clone())?;
         Ok(())

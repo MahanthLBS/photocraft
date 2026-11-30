@@ -234,7 +234,7 @@ mod dab;
 mod heal;
 mod sampling;
 
-pub use clone::{LiveRetouch, clone_preview, clone_preview_periodic};
+pub use clone::{LiveRetouch, clone_preview, clone_preview_on, clone_preview_periodic};
 use clone::{blend_param, clamp_samples, clone_stamp};
 pub(crate) use dab::DabEffect;
 #[cfg(test)]

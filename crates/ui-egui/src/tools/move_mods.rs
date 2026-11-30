@@ -240,6 +240,12 @@ pub fn arrow_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
         // Most specific first: `consume_key` ignores extra ⇧ / ⌥ (`matches_logically`).
         for mods in [Modifiers::SHIFT | Modifiers::ALT, Modifiers::SHIFT, Modifiers::ALT, Modifiers::NONE] {
             if ctx.input_mut(|i| i.consume_key(base | mods, key)) {
+                // A plate stays where it is; its arrows step frames (Enable Timeline Shortcut Keys).
+                if !mods.alt && !crate::timeline_ui::may_nudge(app) {
+                    app.ui.status = tl!("The arrow keys don't move video layers. Drag with the Move tool, or use Edit > Free Transform.").to_string();
+                    app.ui.status_error = false;
+                    return true;
+                }
                 let k = if mods.shift { 10.0 } else { screen_pixel_step(app) };
                 app.nudge_bundle.now = ctx.input(|i| i.time);
                 nudge(app, ux * k, uy * k, mods.alt);

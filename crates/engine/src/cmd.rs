@@ -169,6 +169,8 @@ pub(super) mod variables_cmds;
 mod vector_clipboard;
 pub mod vector_cmds;
 pub(super) mod video_cmds;
+pub mod video_merge;
+pub(super) mod clip_cmds;
 pub mod vp_cmds;
 pub mod warp_cmds;
 pub mod web_cmds;
@@ -646,7 +648,7 @@ fn build() -> Vec<CommandSpec> {
             "Layer Properties",
             [],
             None,
-            r##"{"layer":id?,"layers":[id,…]? (the same change to each, one step: the Layers panel's controls with several layers selected),"name":str? (one layer only),"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which colour channels blend, R G B / C M Y K / L a b)}"##,
+            r##"{"layer":id?,"layers":[id,…]? (the same change to each, one step: the Layers panel's controls with several layers selected),"name":str? (one layer only),"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which colour channels blend, R G B / C M Y K / L a b),"inFrame":frame?,"outFrame":frame? (the timeline frames the layer shows on, from 0, both included; null for no limit at that end)}"##,
             has_layer,
             |s, p| {
                 // Several layers at once (the Layers panel with several selected, as in Photoshop),
@@ -682,6 +684,19 @@ fn build() -> Vec<CommandSpec> {
                     }
                 };
                 let (opacity, fill) = (unit("opacity")?, unit("fill")?);
+                // Outer `None`: the key isn't given; inner `None`: no limit at that end.
+                let frame = |key: &str| -> Result<Option<Option<usize>>> {
+                    match p.get(key) {
+                        None => Ok(None),
+                        Some(Value::Null) => Ok(Some(None)),
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|f| usize::try_from(f).ok())
+                            .map(|f| Some(Some(f)))
+                            .ok_or_else(|| bad("layer.setProps", format!("`{key}` must be a timeline frame, a whole number from 0, or null, got {v}"))),
+                    }
+                };
+                let (in_frame, out_frame) = (frame("inFrame")?, frame("outFrame")?);
                 // Photoshop's History names for a single kind of change; a mix is "Layer Properties".
                 let changed: Vec<&str> = p
                     .as_object()
@@ -693,6 +708,7 @@ fn build() -> Vec<CommandSpec> {
                     ["fill"] => "Fill Opacity Change",
                     ["blend"] => "Blending Change",
                     ["name"] => "Rename Layer",
+                    ["inFrame"] | ["outFrame"] | ["inFrame", "outFrame"] => "Layer Frame Range",
                     _ => "Layer Properties",
                 };
                 // The eye: a history state only with History Options › Make Layer Visibility
@@ -732,6 +748,18 @@ fn build() -> Vec<CommandSpec> {
                         if let Some(v) = p.get("clipped").and_then(Value::as_bool) {
                             l.clipped = v;
                         }
+                        if in_frame.is_some() || out_frame.is_some() {
+                            if l.video.is_some() {
+                                return Err(bad("layer.setProps", "a video layer's range is its clip: use layer.videoLayers.setClip"));
+                            }
+                            let old = l.frame_range;
+                            let first = in_frame.unwrap_or(old.map(|r| r.first)).unwrap_or(0);
+                            let last = out_frame.unwrap_or(old.map(|r| r.last)).unwrap_or(usize::MAX);
+                            if first > last {
+                                return Err(bad("layer.setProps", format!("`inFrame` {first} comes after `outFrame` {last}")));
+                            }
+                            l.frame_range = (first > 0 || last < usize::MAX).then_some(photocraft_doc::FrameRange { first, last });
+                        }
                         if let Some(v) = p.get("locked").and_then(Value::as_bool) {
                             l.locks.all = v;
                         }
@@ -747,6 +775,9 @@ fn build() -> Vec<CommandSpec> {
                                 }
                             }
                         }
+                    }
+                    if in_frame.is_some() || out_frame.is_some() {
+                        doc.sync_frame_ranges();
                     }
                     Ok(())
                 })?;
@@ -836,8 +867,9 @@ fn build() -> Vec<CommandSpec> {
             has_layer,
             move_mask
         ),
-        cmd!("layer.mergeDown", "Merge Down", ["Layer"], None, r##"{"layer":id?}"##, has_layer, |s, p| {
+        cmd!("layer.mergeDown", "Merge Down", ["Layer"], None, r##"{"layer":id?,"videoLayers":"currentFrame"? (a video layer merged onto a still one keeps only its current frame; refused without it. Merged onto a video layer, the layer goes into the current frame)}"##, has_layer, |s, p| {
             let id = layer_param(s, p)?;
+            crate::video_merge::check(s, "layer.mergeDown", &json!({"layer": id.0, "videoLayers": p.get("videoLayers")}))?;
             s.edit("Merge Down", |doc, active| {
                 let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
                 let Some((&idx, parent)) = path.split_last() else { return Err(EngineError::NoLayer(id)) };
@@ -848,7 +880,11 @@ fn build() -> Vec<CommandSpec> {
                 below.push(idx - 1);
                 let lower = doc.layer_at(&below).ok_or(EngineError::NoLayer(id))?.clone();
                 let upper = doc.layer(id).ok_or(EngineError::NoLayer(id))?.clone();
-                let merged = pixels::merge_down(doc, &lower, &upper);
+                let merged = if lower.video.is_some() {
+                    crate::video_merge::bake(doc, &lower, std::slice::from_ref(&upper))?
+                } else {
+                    pixels::merge_down(doc, &lower, &upper)
+                };
                 doc.remove(id);
                 *doc.layer_at_mut(&below).ok_or(EngineError::NoLayer(lower.id))? = merged;
                 *active = Some(lower.id);
@@ -863,7 +899,8 @@ fn build() -> Vec<CommandSpec> {
             }
             merge_group(s, id)
         }),
-        cmd!("layer.flattenImage", "Flatten Image", ["Layer"], None, "{}", has_doc, |s, _| {
+        cmd!("layer.flattenImage", "Flatten Image", ["Layer"], None, r##"{"videoLayers":"currentFrame"? (a document with video layers is refused without it: they keep only their current frame)}"##, has_doc, |s, p| {
+            crate::video_merge::check(s, "layer.flattenImage", p)?;
             s.edit("Flatten Image", |doc, active| {
                 let fmt = doc.pixel_format();
                 let mut bg = Layer::raster("Background", fmt);
@@ -1441,6 +1478,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::trap_cmds::specs());
     v.extend(crate::timeline_cmds::specs());
     v.extend(crate::video_cmds::specs());
+    v.extend(clip_cmds::specs());
     v.extend(crate::jobs::specs());
     v.extend(crate::wia_cmds::specs());
     v.extend(crate::rasterize_style_cmds::specs());

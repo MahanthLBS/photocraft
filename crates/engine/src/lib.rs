@@ -46,8 +46,11 @@ pub mod shell_commands;
 pub mod shortcut_sets;
 pub mod snap;
 pub use variables_cmds::{export_data_sets_with, import_data_sets_text};
-pub use timeline_cmds::{altered_frames, timeline_json};
-pub use video_cmds::{FOOTAGE_BUDGET_ENV, MAX_FOOTAGE_LIMIT_MB, footage_budget_info, new_video_layer_from_reader, render_video_with};
+pub use timeline_cmds::{altered_source_frames, altered_timeline_frames, timeline_json};
+pub use video_cmds::{
+    FOOTAGE_BUDGET_ENV, MAX_FOOTAGE_LIMIT_MB, edit_refusal, footage_budget_info, frame_number, new_video_layer_from_reader, render_video_with,
+    replace_footage_from_reader, sequence_files,
+};
 
 use std::sync::Arc;
 
@@ -150,6 +153,7 @@ pub use cmd::smart_svg_cmds;
 pub use cmd::smartselect_cmds;
 pub use cmd::solid_fill_cmds;
 pub use cmd::stamp_cmds;
+pub use cmd::video_merge;
 pub use cmd::style_asl_cmds;
 pub use cmd::swatch_cmds;
 pub use cmd::symmetry_cmds;
@@ -318,6 +322,9 @@ pub struct Session {
     /// A finished live stroke offered to the `paint.stroke` / `paint.pencil` that commits it
     /// ([`Session::offer_live_stroke`]).
     pub(crate) live_commit: Option<brush_cmds::LiveCommit>,
+    /// Why the timeline's playhead must stay where it is: the shell sets it while a canvas gesture
+    /// (a brush stroke) is on the current frame, so the gesture lands where it started.
+    pub playhead_pinned: Option<&'static str>,
     /// Documents a background open decoded but held back until the user answers the profile
     /// prompt ([`ColorState::open_question`](color_cmds::ColorState::open_question)): `(id,
     /// document, source read-only)`. The shell takes them with [`Session::take_held_open`].

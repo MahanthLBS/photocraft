@@ -755,7 +755,8 @@ fn layer_via(s: &mut Session, cut: bool) -> Result<Value> {
     Ok(json!({"layer": nid.0}))
 }
 
-fn merge_visible(s: &mut Session) -> Result<Value> {
+fn merge_visible(s: &mut Session, p: &Value) -> Result<Value> {
+    crate::video_merge::check(s, "layer.mergeVisible", p)?;
     s.edit("Merge Visible", |doc, active| {
         let visible: Vec<usize> = doc.layers.iter().enumerate().filter(|(_, l)| l.visible).map(|(i, _)| i).collect();
         if visible.len() < 2 && !visible.iter().any(|i| doc.layers[*i].is_group()) {
@@ -1269,7 +1270,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("layer.new.layerViaCopy", "Layer Via Copy", &["Layer", "New"], Some("Cmd+J"), "{}", has_doc, |s, _| layer_via(s, false)),
         spec!("layer.new.layerViaCut", "Layer Via Cut", &["Layer", "New"], Some("Cmd+Shift+J"), "{}", has_pixels, |s, _| layer_via(s, true)),
-        spec!("layer.mergeVisible", "Merge Visible", &["Layer"], Some("Cmd+Shift+E"), "{}", has_doc, |s, _| merge_visible(s)),
+        spec!(
+            "layer.mergeVisible",
+            "Merge Visible",
+            &["Layer"],
+            Some("Cmd+Shift+E"),
+            r##"{"videoLayers":"currentFrame"? (visible video layers are refused without it: they keep only their current frame)}"##,
+            has_doc,
+            merge_visible
+        ),
         spec!("image.autoTone", "Auto Tone", &["Image"], Some("Cmd+Shift+L"), "{}", has_pixels, |s, _| auto_adjust(s, "tone")),
         spec!("image.autoContrast", "Auto Contrast", &["Image"], Some("Cmd+Alt+Shift+L"), "{}", has_pixels, |s, _| auto_adjust(s, "contrast")),
         spec!("image.autoColor", "Auto Color", &["Image"], Some("Cmd+Shift+B"), "{}", has_pixels, |s, _| auto_adjust(s, "color")),

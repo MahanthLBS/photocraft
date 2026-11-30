@@ -91,7 +91,7 @@ pub(super) fn draw_clone_preview(app: &mut PhotocraftApp, painter: &egui::Painte
     let Some(st) = app.session.active() else { return };
     let (display, display_key) = canvas_display(app, &st.doc, output);
     let key = format!(
-        "{:?}:{}:{:?}:{:?}:{map:?}:{}:{}:{}:{}:{wrap}:{}:{}",
+        "{:?}:{}:{:?}:{:?}:{map:?}:{}:{}:{}:{}:{wrap}:{}:{}:{:?}",
         st.doc.id,
         st.revision,
         st.active_layer,
@@ -101,7 +101,8 @@ pub(super) fn draw_clone_preview(app: &mut PhotocraftApp, painter: &egui::Painte
         overlay.invert,
         overlay.blend,
         overlay.clipped,
-        radius.to_bits()
+        radius.to_bits(),
+        photocraft_engine::presets::clone_source::source_frame(&app.session)
     );
     let brush = overlay.clipped.then_some(&app.session.tools.brush);
     if app.clone_preview.as_ref().is_none_or(|c| c.key != key || c.brush.as_ref() != brush) {
@@ -131,7 +132,7 @@ pub(super) fn draw_clone_preview(app: &mut PhotocraftApp, painter: &egui::Painte
         // composite, whatever Sample reads), so Difference turns black where they line up.
         if overlay.blend != "normal" {
             let here = Mapping { source: (0.0, 0.0), anchor: (0.0, 0.0), m: [1.0, 0.0, 0.0, 1.0] };
-            let Ok(under) = photocraft_engine::retouch_cmds::clone_preview_periodic(&app.session, rect, &here, "all", wrap) else {
+            let Ok(under) = photocraft_engine::retouch_cmds::clone_preview_on(&app.session, rect, &here, "all", wrap, None) else {
                 return;
             };
             for (px, d) in buf.px.iter_mut().zip(&under.px) {
@@ -259,6 +260,9 @@ impl LiveStroke {
 pub(crate) struct CommittedStroke {
     pub(crate) doc: photocraft_doc::DocId,
     pub(crate) revision: u64,
+    /// The revision the live stroke was drawn over. A cache of any other one (the playhead moved
+    /// since) shows other pixels under the stroke and redraws in full.
+    pub(crate) from: u64,
     key: u64,
     damage: Vec<DRect>,
     /// What the commit repaints beyond the stroke whatever a cache showed: the layer's whole
@@ -270,7 +274,7 @@ pub(crate) struct CommittedStroke {
 impl CommittedStroke {
     #[cfg(test)]
     pub(crate) fn for_test(key: u64, damage: Vec<DRect>) -> Self {
-        Self { doc: photocraft_doc::DocId(0), revision: 0, key, damage, relayout: DRect::EMPTY }
+        Self { doc: photocraft_doc::DocId(0), revision: 0, from: 0, key, damage, relayout: DRect::EMPTY }
     }
 
     /// The raw preview key of the live stroke's last step: what a cache showed at release.
@@ -676,7 +680,7 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             }
         }
     }
-    let LiveStroke { stroke, doc, key, damage, .. } = l;
+    let LiveStroke { stroke, doc, key, damage, revision: from, .. } = l;
     let before = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| st.doc.clone());
     if let EngineStroke::Brush(stroke) = stroke
         && app.session.offer_live_stroke(*stroke).is_err()
@@ -693,10 +697,10 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
         && let Some((revision, after)) = after
     {
         let relayout = before.map_or(DRect::EMPTY, |b| photocraft_compose::relayout_damage(&b, &after));
-        app.committed_stroke = Some(CommittedStroke { doc, revision, key, damage, relayout });
+        app.committed_stroke = Some(CommittedStroke { doc, revision, from, key, damage, relayout });
     } else {
         // Rendered again from scratch: the commit's damage rect refreshes the stroke.
-        let shown = CommittedStroke { doc, revision: 0, key, damage, relayout: DRect::EMPTY };
+        let shown = CommittedStroke { doc, revision: 0, from, key, damage, relayout: DRect::EMPTY };
         // Raw preview key 0 = the document itself (its colour display folded in).
         shown_as_document(app, doc, |k| shown.since(k).is_some());
     }

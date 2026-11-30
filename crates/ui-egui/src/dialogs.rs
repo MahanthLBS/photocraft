@@ -326,6 +326,7 @@ fn command_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, d: &Dialog, fields: 
         _ if crate::new_layer_ui::owns(fields) => crate::new_layer_ui::body(ui, fields),
         _ if crate::mask_trash_prompt::owns(fields) => crate::mask_trash_prompt::body(ui, fields),
         _ if crate::rasterize_prompt::owns(fields) => crate::rasterize_prompt::body(ui, fields),
+        _ if crate::video_prompt::owns(fields) => crate::video_prompt::body(ui, fields),
         _ if crate::duplicate_layer_ui::owns(fields) => crate::duplicate_layer_ui::body(app, ui, fields),
         _ if crate::stack_dialog::owns(fields) => crate::stack_dialog::body(app, ui, fields, d.id),
         _ if crate::tool_reset::owns(fields) => crate::tool_reset::body(ui),
@@ -527,6 +528,8 @@ fn button_row(
                 fields.insert("choice".into(), json!("rasterize"));
             }
             hit
+        } else if crate::video_prompt::owns(fields) {
+            crate::video_prompt::buttons(ui, fields)
         } else if crate::preset_group_prompt::owns(fields) {
             // Import as New Group / Cancel / Replace (#10640): Enter keeps the group.
             let new = DialogButton::new(ButtonRole::Default, tl!("Import as New Group"), 150.0);
@@ -909,6 +912,7 @@ const ROUTES: &[fn(&Fields) -> bool] = &[
     crate::new_group_ui::owns,
     crate::mask_trash_prompt::owns,
     crate::rasterize_prompt::owns,
+    crate::video_prompt::owns,
     crate::duplicate_layer_ui::owns,
     crate::stack_dialog::owns,
     crate::tool_reset::owns,
@@ -1123,6 +1127,7 @@ fn confirm_command(app: &mut PhotocraftApp, d: Dialog) -> Result<Value, String> 
         _ if crate::new_layer_ui::owns(&d.fields) => crate::new_layer_ui::confirm(app, &d.fields),
         _ if crate::mask_trash_prompt::owns(&d.fields) => crate::mask_trash_prompt::confirm(app, &d.fields),
         _ if crate::rasterize_prompt::owns(&d.fields) => crate::rasterize_prompt::confirm(app, &d.fields),
+        _ if crate::video_prompt::owns(&d.fields) => crate::video_prompt::confirm(app, &d.fields),
         _ if crate::duplicate_layer_ui::owns(&d.fields) => crate::duplicate_layer_ui::confirm(app, &d.fields),
         _ if crate::stack_dialog::owns(&d.fields) => crate::stack_dialog::confirm(app, &d.fields),
         _ if crate::tool_reset::owns(&d.fields) => crate::tool_reset::confirm(app),
@@ -1320,6 +1325,7 @@ pub mod palette;
 pub(crate) mod pattern_fill_ui;
 pub mod preset_group_prompt;
 pub mod rasterize_prompt;
+pub mod video_prompt;
 pub mod replace_prompt;
 pub(super) mod rgb_histogram;
 pub mod screen_picker;

@@ -34,7 +34,7 @@ pub fn supports(doc: &Document) -> bool {
 }
 
 fn stack_supported(layers: &[Layer], depth: u32) -> bool {
-    depth <= MAX_DEPTH && layers.iter().filter(|l| l.visible).all(|l| layer_supported(l, depth))
+    depth <= MAX_DEPTH && layers.iter().filter(|l| l.shown()).all(|l| layer_supported(l, depth))
 }
 
 fn layer_supported(l: &Layer, depth: u32) -> bool {
@@ -223,7 +223,7 @@ fn stand_in_effect(e: &mut Effect, planes: Planes) {
 
 fn stand_in_layer(l: &mut Layer, planes: Planes, depth: SampleType, canvas: Rect) {
     // The compositor never draws a hidden layer (nor what is clipped to it): no stand-in needed.
-    if !l.visible {
+    if !l.shown() {
         return;
     }
     let cache = |c: &mut Option<Surface>| {

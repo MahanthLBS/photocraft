@@ -81,19 +81,21 @@ pub(crate) fn canvas_display(
     doc: &Document,
     display: Option<u32>,
 ) -> (Option<std::sync::Arc<photocraft_engine::display_color::CanvasDisplay>>, u64) {
+    // Onion skin adds other frames to what is shown, so it is part of the key.
+    let onion = crate::timeline_ui::onion::key(app, doc.id);
     match app.session.color.canvas_display_for(doc, display.or(app.session.color.main_display)) {
         Ok(d) => {
-            let k = d.key;
+            let k = d.key ^ onion;
             (Some(d), k)
         }
-        Err(_) => (None, 0),
+        Err(_) => (None, onion),
     }
 }
 
 /// [`canvas_display`]'s key for the GPU canvas texture: what the texture stores, the same on
 /// every display (the display LUT holds the monitor profile).
-pub(super) fn texture_key(display: Option<&photocraft_engine::display_color::CanvasDisplay>) -> u64 {
-    display.map_or(0, |d| d.texture_key)
+pub(super) fn texture_key(app: &PhotocraftApp, doc: photocraft_doc::DocId, display: Option<&photocraft_engine::display_color::CanvasDisplay>) -> u64 {
+    display.map_or(0, |d| d.texture_key) ^ crate::timeline_ui::onion::key(app, doc)
 }
 
 /// `app.canvases` key: CPU canvas textures are per document and display (they hold monitor
@@ -107,6 +109,12 @@ pub(crate) const GPU_OUTPUT: u32 = u32::MAX;
 
 /// The document to render: the committed one, or a clone with the live adjustment preview applied.
 pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Arc<Document>, u64) {
+    let shown = edited_doc(app, idx);
+    crate::timeline_ui::onion::over(app, idx, shown)
+}
+
+/// [`display_doc`] without the timeline's onion skin.
+fn edited_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Arc<Document>, u64) {
     if let Some(shown) = crate::frame_tool::display_doc(app, idx) {
         return shown;
     }

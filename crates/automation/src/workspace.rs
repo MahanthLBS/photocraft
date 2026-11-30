@@ -65,8 +65,10 @@ impl AuthorizedWorkspace {
 
     /// Read bytes and derive a conservative implicit-save request from the same
     /// selected capability. A different read root must never redirect an implicit
-    /// save to a same-named file in the write root. Aliases and nested roots need an
-    /// explicit Save As; this is not canonical desktop document identity.
+    /// save to a same-named file in the write root: a relative path read there has no
+    /// save path. An absolute path names one file whichever root it was read through, so it
+    /// keeps its save path when the write root holds that very file (a job's work folder
+    /// inside a drive granted for reading).
     pub fn read_with_save_path(&self, path: &str) -> Result<(Vec<u8>, Option<String>), AutomationError> {
         let (mut file, root) = self.open_read(path)?;
         let metadata = file.metadata().map_err(|e| file_error("read", path, e))?;
@@ -75,7 +77,7 @@ impl AuthorizedWorkspace {
         }
         // Retain main's bounded, growth-checked reads while keeping save provenance.
         let bytes = read_to_observed_length(&mut file, metadata.len())?;
-        let save_path = self.write.as_ref().filter(|write| Arc::ptr_eq(&root.dir, &write.dir)).map(|_| path.to_owned());
+        let save_path = self.write.as_ref().filter(|write| Arc::ptr_eq(&root.dir, &write.dir) || holds_file(write, path, &metadata)).map(|_| path.to_owned());
         Ok((bytes, save_path))
     }
 
@@ -272,6 +274,30 @@ fn read_to_observed_length(reader: &mut impl Read, observed_length: u64) -> Resu
     }
 }
 
+/// Whether the absolute request `path` names, beneath `root`, the file `read` was measured from.
+fn holds_file(root: &RootCapability, path: &str, read: &cap_std::fs::Metadata) -> bool {
+    if !Path::new(path).is_absolute() {
+        return false;
+    }
+    let Ok(Some(relative)) = scoped_path(path, root) else { return false };
+    root.dir.open(&relative).and_then(|file| file.metadata()).is_ok_and(|held| held.is_file() && same_file(&held, read))
+}
+
+/// Whether two opens reached the same file.
+#[cfg(unix)]
+fn same_file(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Whether two opens reached the same file: std has no stable file identity here, so by what both
+/// report of it, which a same-named file elsewhere doesn't share.
+#[cfg(not(unix))]
+fn same_file(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata) -> bool {
+    let time = |t: std::io::Result<cap_std::time::SystemTime>| t.ok().map(cap_std::time::SystemTime::into_std);
+    a.len() == b.len() && time(a.modified()).is_some() && time(a.modified()) == time(b.modified()) && time(a.created()) == time(b.created())
+}
+
 fn open_root(path: &Path, authority: &str, opened: &[RootCapability]) -> Result<RootCapability, AutomationError> {
     if path.as_os_str().is_empty() {
         return Err(AutomationError::BadRequest(format!("automation {authority} root is empty")));
@@ -459,6 +485,7 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
                 | "edit.presets.migratePresets"
                 | "measurementLog.export"
                 | "layer.videoLayers.newVideoLayerFromFile"
+                | "file.openImageSequence"
                 | "layer.videoLayers.replaceFootage"
                 | "layer.videoLayers.reloadFrame"
         )

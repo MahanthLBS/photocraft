@@ -14,6 +14,8 @@ pub const SHELL_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("tool.resetAll", "Reset All Tools", &[], None),
     // Window › Timeline's Play/Pause (the panel plays the timeline; the engine only holds it).
     ("timeline.playPause", "Play/Pause", &[], None),
+    ("timeline.goToFrame", "Go to Frame…", &[], None),
+    ("timeline.toggleOnionSkin", "Onion Skin", &[], None),
     ("window.panel.group", "Change Panel Group", &[], None),
     ("window.panel.layout", "Change Panel Layout", &[], None),
     ("window.panel.move", "Move Panel", &[], None),

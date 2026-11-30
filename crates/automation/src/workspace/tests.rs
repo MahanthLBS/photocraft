@@ -1124,6 +1124,29 @@ fn streamed_save_follows_read_provenance_across_ordered_roots() {
     assert_eq!(std::fs::read(work.join("same.png")).unwrap(), b"work");
 }
 
+/// An absolute path keeps its save path whichever read root it was read through, as long as the
+/// write root holds that very file; a same-named file elsewhere never does.
+#[test]
+fn an_absolute_path_inside_the_write_root_keeps_its_save_path() {
+    let (drive, _, _) = roots("drive-and-job");
+    let job = drive.join("show/shot/work");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("plate.pcraft"), b"workfile").unwrap();
+    std::fs::write(drive.join("plate.pcraft"), b"another").unwrap();
+    let absolute = |p: &Path| p.to_string_lossy().into_owned();
+    // The drive first (nested write root), the write root not a read root at all, and both.
+    for reads in [vec![drive.as_path()], vec![drive.as_path(), job.as_path()], vec![job.as_path(), drive.as_path()]] {
+        let workspace = AuthorizedWorkspace::with_read_roots(reads, Some(&job)).unwrap();
+        let inside = absolute(&job.join("plate.pcraft"));
+        assert_eq!(workspace.read_with_save_path(&inside).unwrap(), (b"workfile".to_vec(), Some(inside.clone())));
+        workspace.write(&inside, b"workfile").unwrap();
+        // Outside the write root, and a relative name that happens to exist in both: none.
+        assert_eq!(workspace.read_with_save_path(&absolute(&drive.join("plate.pcraft"))).unwrap().1, None);
+    }
+    let workspace = AuthorizedWorkspace::with_read_roots([drive.as_path()], Some(&job)).unwrap();
+    assert_eq!(workspace.read_with_save_path("plate.pcraft").unwrap(), (b"another".to_vec(), None));
+}
+
 #[test]
 fn every_read_root_is_validated_and_write_roots_never_imply_reads() {
     let (library, work, _) = roots("root-validation");

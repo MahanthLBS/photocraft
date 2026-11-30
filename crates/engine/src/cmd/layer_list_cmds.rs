@@ -27,7 +27,7 @@ fn row(l: &Layer, selected: &[LayerId], active: Option<LayerId>) -> Value {
             photocraft_doc::VideoSource::File { path } => Some(path.as_str()),
             photocraft_doc::VideoSource::Blank => None,
         };
-        json!({"frames": v.len(), "fps": v.fps, "source": source})
+        json!({"frames": v.len(), "fps": v.fps, "source": source, "showAltered": v.show_altered})
     });
     json!({
         "id": l.id.0,
@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "List Layers",
         menu: &[],
         shortcut: None,
-        params: r##"{"document":index?,"flat":bool=false} → {"layers":[{"id","name","kind","visible","bounds":[x,y,w,h]|null,"selected","active","video":{"frames","fps","source"}|null,"children"?}],"activeLayer":id?} (top-down; groups list their "children", or with "flat" every layer is one row with its "depth" and "parent" group id; a video layer's "kind" is "Pixel" and its "video" is set)"##,
+        params: r##"{"document":index?,"flat":bool=false} → {"layers":[{"id","name","kind","visible","bounds":[x,y,w,h]|null,"selected","active","video":{"frames","fps","source","showAltered"}|null,"children"?}],"activeLayer":id?} (top-down; groups list their "children", or with "flat" every layer is one row with its "depth" and "parent" group id; a video layer's "kind" is "Pixel" and its "video" is set)"##,
         enabled: has_doc,
         run,
         journal: false,

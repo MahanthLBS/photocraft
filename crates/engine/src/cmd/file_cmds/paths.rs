@@ -133,7 +133,9 @@ pub fn layered_extension(ext: &str) -> bool {
 /// original is never overwritten with less than it had (#3806).
 pub fn holds(doc: &photocraft_doc::Document, ext: &str) -> bool {
     match ext {
-        "psd" | "psb" | "pcraft" => true,
+        "pcraft" => true,
+        // Photoshop files are written without the timeline and with one frame of each video layer.
+        "psd" | "psb" => !doc.has_animation(),
         "ora" => photocraft_io::ora_losses(doc).is_empty(),
         _ => false,
     }

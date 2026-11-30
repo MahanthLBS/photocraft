@@ -140,6 +140,10 @@ pub(super) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     if let Some(c) = crate::preset_panels::checked(app, id) {
         return Some(c);
     }
+    if id == "layer.videoLayers.showAlteredVideo" {
+        let st = app.session.active()?;
+        return st.active_layer.and_then(|l| st.doc.layer(l)?.video.as_ref()).map(|v| v.show_altered);
+    }
     if let Some(c) = crate::timeline_ui::checked(app, id) {
         return Some(c);
     }

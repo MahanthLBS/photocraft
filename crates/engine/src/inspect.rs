@@ -36,7 +36,36 @@ pub fn document_detail(d: &DocState) -> Value {
     document_with(d, true)
 }
 
+/// Adds each video layer's `alteredFrames` (the timeline frames painted over, from 0; without a
+/// timeline, footage frames) to its `video`.
+fn add_altered(doc: &photocraft_doc::Document, v: &mut Value) {
+    let layer = v["id"].as_u64().and_then(|id| doc.layer(photocraft_doc::LayerId(id)));
+    if let Some(l) = layer
+        && let Some(video) = v.get_mut("video").and_then(Value::as_object_mut)
+    {
+        let frames = if doc.timeline.is_some() { crate::altered_timeline_frames(doc, l) } else { crate::altered_source_frames(doc, l) };
+        video.insert("alteredFrames".into(), json!(frames));
+    }
+    if let Some(children) = v.get_mut("children").and_then(Value::as_array_mut) {
+        for c in children {
+            add_altered(doc, c);
+        }
+    }
+}
+
 fn document_with(d: &DocState, detail: bool) -> Value {
+    let mut v = document_json(d, detail);
+    if d.doc.has_animation()
+        && let Some(layers) = v.get_mut("layers").and_then(Value::as_array_mut)
+    {
+        for l in layers {
+            add_altered(&d.doc, l);
+        }
+    }
+    v
+}
+
+fn document_json(d: &DocState, detail: bool) -> Value {
     let doc = &d.doc;
     let selected = d.selected_layers();
     let instances = smart_instances(&doc.layers);
@@ -68,7 +97,7 @@ fn document_with(d: &DocState, detail: bool) -> Value {
         "lastAppliedComp": doc.last_applied_comp,
         "measurement": {"scale": doc.measurement.scale.describe(), "ruler": doc.measurement.ruler.map(|r| json!({"start": r.start, "end": r.end, "protractor": r.protractor})), "count": doc.measurement.count_total(), "countGroups": doc.measurement.count_groups.len()},
         "notes": doc.notes.iter().map(|n| json!({"author": n.author, "text": n.text, "position": n.position})).collect::<Vec<_>>(),
-        "timeline": doc.timeline.as_ref().map(|t| json!({"fps": t.fps, "duration": t.duration, "current": t.current})),
+        "timeline": doc.timeline.as_ref().map(|t| json!({"fps": t.fps, "duration": t.duration, "current": t.current, "startNumber": t.start_number})),
         "variables": (!doc.variables.is_empty()).then(|| json!({
             "defs": doc.variables.defs.iter().map(|vd| json!({"name": vd.name, "layer": vd.layer.0})).collect::<Vec<_>>(),
             "dataSets": doc.variables.data_sets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
@@ -219,7 +248,19 @@ fn layer_sel(
             photocraft_doc::VideoSource::Blank => Value::String("blank".into()),
             photocraft_doc::VideoSource::File { path } => json!({ "file": path }),
         };
-        v["video"] = json!({"frames": vid.frames.len(), "fps": vid.fps, "showAltered": vid.show_altered, "source": source});
+        v["video"] = json!({
+            "frames": vid.frames.len(),
+            "fps": vid.fps,
+            "showAltered": vid.show_altered,
+            "source": source,
+            "start": vid.start,
+            "trimIn": vid.trim_in,
+            "trimOut": vid.trim_out,
+            "interpretFps": vid.interpret_fps,
+        });
+    }
+    if let Some(r) = l.frame_range {
+        v["frameRange"] = json!({"inFrame": r.first, "outFrame": (r.last < usize::MAX).then_some(r.last)});
     }
     v
 }

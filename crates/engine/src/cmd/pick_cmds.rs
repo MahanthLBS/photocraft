@@ -36,7 +36,7 @@ fn layers_hit(doc: &Document, x: i32, y: i32, type_bounds: bool) -> Vec<LayerId>
     let mut out = Vec::new();
     for (path, _, l) in rows.iter().rev() {
         // The layer and every enclosing group must be visible.
-        if !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
+        if !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.shown())) {
             continue;
         }
         // An artboard clips its layers to the board (#1531): pixels past its edge aren't shown,
@@ -155,7 +155,7 @@ fn layers_in_rect_with_locks(doc: &Document, r: Rect, group: bool, skip_position
                 let locks = doc.effective_locks(l.id);
                 locks.all || (skip_position_locked && locks.position)
             }
-            || !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible))
+            || !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.shown()))
         {
             continue;
         }

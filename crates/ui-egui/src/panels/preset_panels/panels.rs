@@ -636,6 +636,27 @@ pub fn clone_source_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
         ui.end_row();
     });
+    // Where on the timeline the source is sampled.
+    let timeline = app.session.active().and_then(|d| d.doc.timeline.clone());
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let mut frames = slot.frame_offset;
+        ui.label(egui::RichText::new(tl!("Frame Offset:")).color(t.text_dim).size(11.5));
+        let field = egui::DragValue::new(&mut frames).range(-100_000..=100_000).speed(0.1);
+        if ui.add_enabled(timeline.is_some() && !slot.lock_frame, field).accessible_name(tl!("Frame Offset")).changed() {
+            action = Some(json!({"frameOffset": frames}));
+        }
+        let mut lock = slot.lock_frame;
+        ui.add_enabled_ui(timeline.is_some(), |ui| {
+            if crate::widgets::checkbox(ui, &mut lock, tl!("Lock Frame")).changed() {
+                action = Some(json!({"lockFrame": lock}));
+            }
+        });
+    });
+    if let (Some(tl), Some(f)) = (&timeline, slot.frame.filter(|_| slot.lock_frame)) {
+        let text = crate::i18n::fmt(tl!("Sampling frame {n}"), &[("n", &tl.number(f).to_string())]);
+        ui.label(egui::RichText::new(text).color(t.text_dim).size(11.0));
+    }
     if let Some(p) = action {
         run(app, "cloneSource.set", p);
     }

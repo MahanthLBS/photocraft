@@ -40,7 +40,7 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
             for c in &g.children {
                 // A styled group's maps come from its children's composite, so how each child
                 // composites (unlike the group's own visibility and opacity) shapes them.
-                (c.visible, c.opacity.to_bits(), c.clipped).hash(h);
+                (c.shown(), c.opacity.to_bits(), c.clipped).hash(h);
                 format!("{:?}", c.blend).hash(h);
                 layer_identity(c, h, pin);
             }
@@ -181,7 +181,7 @@ pub(crate) fn fx_over_budget(layers: &[Layer], canvas: Rect) -> bool {
 pub(crate) fn fx_region_bytes(layers: &[Layer], canvas: Rect) -> u64 {
     fn bytes(layers: &[Layer], canvas: Rect, depth: u32) -> u64 {
         let mut total = 0u64;
-        for l in layers.iter().filter(|l| l.visible) {
+        for l in layers.iter().filter(|l| l.shown()) {
             if effects::has_effects(l) {
                 let m = effects::margin(l);
                 let region = effect_source_bounds(l, canvas).inflate(m).intersect(&canvas.inflate(m));

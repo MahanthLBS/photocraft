@@ -127,6 +127,12 @@ fn stamp_down(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The two layers on their own, composited in bands; the lower one keeps its id, name and
         // blend mode, clipping, label and link, as Merge Down does.
+        // Onto a video layer it goes into the current frame, as painting does.
+        if lower.video.is_some() {
+            let merged = crate::video_merge::bake(doc, &lower, std::slice::from_ref(&upper))?;
+            *doc.layer_at_mut(&below).ok_or(EngineError::NoLayer(lower.id))? = merged;
+            return Ok(());
+        }
         let mut tmp = doc.clone();
         let mut base = lower.clone();
         base.visible = true;

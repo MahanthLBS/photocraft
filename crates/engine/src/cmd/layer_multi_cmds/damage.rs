@@ -169,10 +169,13 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         blend_if,
         advanced,
         video: _,
+        frame_range: _,
+        off_frame,
         xmp: _,
     } = a;
     *id == b.id
         && *visible == b.visible
+        && *off_frame == b.off_frame
         && *blend == b.blend
         && *opacity == b.opacity
         && *fill_opacity == b.fill_opacity
@@ -692,9 +695,9 @@ pub(crate) fn grow_hint(doc: &Document, hint: Rect) -> Rect {
         let mut base_visible = true;
         for l in layers {
             if !l.clipped {
-                base_visible = l.visible;
+                base_visible = l.shown();
             }
-            if !l.visible || !base_visible {
+            if !l.shown() || !base_visible {
                 continue;
             }
             let feather = l.mask.as_ref().map_or(0.0, |m| m.feather);

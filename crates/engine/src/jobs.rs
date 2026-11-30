@@ -952,6 +952,9 @@ pub enum OpenSource {
 /// The command id open jobs report (there is no engine command: opening is the shell's).
 pub const OPEN_JOB: &str = "file.open";
 
+/// The command id save jobs report (saving is the shell's too).
+pub const SAVE_JOB: &str = "file.save";
+
 /// The import settings files are opened and placed with.
 pub fn import_options(prefs: &crate::prefs::Preferences) -> photocraft_io::ImportOptions {
     photocraft_io::ImportOptions {
@@ -1694,6 +1697,17 @@ impl Session {
         Some(format!("“{}” is still running on this document; wait for it to finish or cancel it (Esc)", job.label))
     }
 
+    /// Why the active document's playhead can't move now (None = it can): a stroke belongs to the
+    /// frame it started on, and an edit running in the background was computed from this frame.
+    /// A save isn't an edit: it has its own copy of the document.
+    pub(crate) fn playhead_conflict(&self) -> Option<String> {
+        if let Some(why) = self.playhead_pinned {
+            return Some(why.to_string());
+        }
+        let job = self.active_job().filter(|j| j.command != SAVE_JOB)?;
+        Some(format!("“{}” is still running on this frame; wait for it to finish or cancel it (Esc)", job.label))
+    }
+
     /// Cancel the jobs editing document `doc` (it is closing). A job past its commit keeps
     /// running and its result is still applied (see [`JobCtx::commit`]).
     pub(crate) fn cancel_jobs_on(&mut self, doc: DocId) -> CancelReport {
@@ -2036,7 +2050,10 @@ impl Session {
                 let i =
                     self.documents().iter().position(|st| st.doc.id == *d).ok_or_else(|| EngineError::Other(format!("`{label}`: the document was closed")))?;
                 let unchanged = snapshot.as_ref().is_some_and(|w| self.documents().get(i).is_some_and(|st| Weak::ptr_eq(w, &Arc::downgrade(&st.doc))));
-                if !unchanged {
+                // A save wrote the document it started from and changes nothing here, so a playhead
+                // that moved meanwhile (Play) doesn't undo it: discarding it left the file written
+                // and the document not knowing.
+                if !unchanged && command != SAVE_JOB {
                     return Err(EngineError::Other(format!("`{label}`: the document changed while it ran; the result was discarded")));
                 }
                 self.active = Some(i);

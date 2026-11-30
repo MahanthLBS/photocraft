@@ -77,7 +77,7 @@ fn stack_supported(layers: &[Layer], depth: u32) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
-    clip_groups(layers).all(|(base, clipped)| !base.visible || layer_supported(base, clipped, depth))
+    clip_groups(layers).all(|(base, clipped)| !base.shown() || layer_supported(base, clipped, depth))
 }
 
 /// What every natively composited layer needs, whatever its content.
@@ -115,7 +115,7 @@ fn layer_supported(l: &Layer, clipped: &[Layer], depth: u32) -> bool {
     let content = match &l.content {
         // A stroked shape with clipped layers draws its stroke above them (the compositor's
         // split path), which this path doesn't do.
-        LayerContent::Shape(sh) if sh.stroke.is_some() && clipped.iter().any(|c| c.visible) => false,
+        LayerContent::Shape(sh) if sh.stroke.is_some() && clipped.iter().any(|c| c.shown()) => false,
         LayerContent::Raster(_) | LayerContent::Text(_) | LayerContent::Shape(_) | LayerContent::Smart(_) | LayerContent::Fill(_) => {
             cmyk_pixels(l) && separable(l.blend)
         }
@@ -123,12 +123,12 @@ fn layer_supported(l: &Layer, clipped: &[Layer], depth: u32) -> bool {
             g.artboard.is_none()
                 && (separable(l.blend) || l.blend == BlendMode::PassThrough)
                 // A pass-through group with clipped layers mixes them through its isolated rendering.
-                && !(passes_through(l) && clipped.iter().any(|c| c.visible))
+                && !(passes_through(l) && clipped.iter().any(|c| c.shown()))
                 && stack_supported(&g.children, depth + 1)
         }
         LayerContent::Adjustment(a) => ink_adjustment(a) && separable(l.blend),
     };
-    content && clipped.iter().filter(|c| c.visible).all(|c| plain(c) && (cmyk_pixels(c) || adjusts_inks(c)) && separable(c.blend))
+    content && clipped.iter().filter(|c| c.shown()).all(|c| plain(c) && (cmyk_pixels(c) || adjusts_inks(c)) && separable(c.blend))
 }
 
 /// Adjustments whose CMYK result is defined ink by ink, applied here on ink values: Invert and
@@ -466,7 +466,7 @@ pub(crate) fn quantize_inks(px: &mut [Cmyka], q: f32) {
 /// Clipped layers onto their base's own rendering: each blends as if the base were opaque and
 /// the base keeps its alpha.
 fn composite_clipped(clipped: &[Layer], base: &mut CmykBuffer, cx: &Ctx) {
-    for c in clipped.iter().filter(|c| c.visible) {
+    for c in clipped.iter().filter(|c| c.shown()) {
         if let LayerContent::Adjustment(adj) = &c.content {
             let mut adjusted = base.clone();
             adjust_inks(adj, &mut adjusted, cx.depth);
@@ -522,7 +522,7 @@ fn blend_into(backdrop: &mut CmykBuffer, src: &CmykBuffer, mode: BlendMode, opac
 
 fn composite_stack(layers: &[Layer], backdrop: &mut CmykBuffer, cx: &Ctx) {
     for (base, clipped) in clip_groups(layers) {
-        if base.visible {
+        if base.shown() {
             composite_layer(base, clipped, backdrop, cx);
             if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, super::adjustment_quantum(cx.depth)) {
                 quantize_inks(&mut backdrop.px, q);

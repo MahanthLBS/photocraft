@@ -49,7 +49,7 @@ pub use variables::{DataSet, DataValue, PixelAlign, PixelMethod, VarKind, Variab
 pub use vector::{
     ClippingPath, FillRule, Knot, LineCap, LineJoin, LiveShape, NamedPath, Path, PathOp, ShapeLayer, ShapeStroke, StrokeAlign, Subpath, VectorMask,
 };
-pub use video::{MAX_START_NUMBER, Timeline, VideoData, VideoSource};
+pub use video::{FrameRange, MAX_CLIP_START, MAX_START_NUMBER, Timeline, VideoData, VideoSource};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -685,6 +685,11 @@ pub struct Layer {
     pub advanced: AdvancedBlending,
     /// Layer › Video Layers frame stack (None for a normal layer).
     pub video: Option<VideoData>,
+    /// The timeline frames a still layer shows on; `None` shows it on every frame.
+    pub frame_range: Option<FrameRange>,
+    /// The playhead is outside `frame_range`, so the layer draws nothing whatever `visible` says.
+    /// Derived from the timeline ([`Document::sync_frame_ranges`]), never saved.
+    pub off_frame: bool,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -723,8 +728,14 @@ impl Layer {
             blend_if: BlendIf::default(),
             advanced: AdvancedBlending::default(),
             video: None,
+            frame_range: None,
+            off_frame: false,
             xmp: None,
         }
+    }
+    /// Whether the layer draws: its eye is on and the playhead is inside its frame range.
+    pub fn shown(&self) -> bool {
+        self.visible && !self.off_frame
     }
     pub fn raster(name: impl Into<String>, format: PixelFormat) -> Self {
         Self::new(name, LayerContent::Raster(Surface::new(format)))
@@ -1133,6 +1144,21 @@ impl Document {
             }
         });
         health
+    }
+
+    /// Marks the layers whose frame range the playhead is outside of ([`Layer::off_frame`]). Run
+    /// after the playhead, a range or the timeline changes; without a timeline every layer shows.
+    pub fn sync_frame_ranges(&mut self) {
+        fn rec(layers: &mut [Layer], at: Option<usize>) {
+            for l in layers {
+                l.off_frame = matches!((l.frame_range, at), (Some(r), Some(at)) if !r.contains(at));
+                if let Some(children) = l.children_mut() {
+                    rec(children, at);
+                }
+            }
+        }
+        let at = self.timeline.as_ref().map(|t| t.current);
+        rec(&mut self.layers, at);
     }
 
     /// Whether the document has a timeline or a video layer. PSD, PSB and the flat formats store

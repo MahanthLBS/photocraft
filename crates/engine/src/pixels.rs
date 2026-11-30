@@ -13,7 +13,7 @@ pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, 
     let area = solo
         .layers
         .iter()
-        .filter(|layer| layer.visible)
+        .filter(|layer| layer.shown())
         // Composite bounds include layer effects (a drop shadow reaches past the pixels); `None`
         // means the layer may draw anywhere.
         .map(|layer| photocraft_compose::composite_bounds(layer, canvas).unwrap_or(canvas))
@@ -36,7 +36,7 @@ pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::Pix
     let reach = solo
         .layers
         .iter()
-        .filter(|layer| layer.visible)
+        .filter(|layer| layer.shown())
         .map(|layer| {
             let margin = if photocraft_compose::effects::has_effects(layer) { photocraft_compose::effects::margin(layer) } else { 0 };
             let bounds = photocraft_compose::layer_bounds(layer, canvas);
@@ -47,7 +47,7 @@ pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::Pix
     let area = solo
         .layers
         .iter()
-        .filter(|layer| layer.visible)
+        .filter(|layer| layer.shown())
         .map(|layer| photocraft_compose::composite_bounds(layer, reach).unwrap_or(canvas))
         .filter(|bounds| !bounds.is_empty())
         .reduce(|a, b| a.union(&b))

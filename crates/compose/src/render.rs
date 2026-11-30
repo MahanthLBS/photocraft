@@ -7,7 +7,7 @@ use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, mult
 /// inside hidden groups are left out.
 pub(crate) fn visible_layers(layers: &[Layer]) -> Vec<&Layer> {
     fn rec<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) {
-        for l in layers.iter().filter(|l| l.visible) {
+        for l in layers.iter().filter(|l| l.shown()) {
             out.push(l);
             if let Some(children) = l.children() {
                 rec(children, out);

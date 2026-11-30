@@ -36,6 +36,10 @@
 //!   File with every frame file read under the automation read roots, in the order given, centred
 //!   on the canvas unless `center: false` (`fit: true` scales it to fit first); `memoryLimitMB`
 //!   replaces the footage limit for this import; reply `{layer, frames}`
+//! - `app.replaceFootage {layer, paths, keepAltered?, fps?, center?, fit?, memoryLimitMB?}`:
+//!   Replace Footage on a video layer, its frame files read like `app.newVideoLayer`'s; the layer
+//!   keeps its id, name and place, and its painted pixels unless `keepAltered: false`; reply
+//!   `{layer, frames, alteredKept, alteredDropped}`
 //! - `app.footageBudget`: the footage limit imports get (`limitMB`, `source`, `automaticMB`,
 //!   `maxMB`, `env`, `spill`, `availableRamMB`)
 //! - `host.events`: the clicks on the launching integration's menu (`--host-menu`) since the
@@ -72,15 +76,15 @@ pub type ControlResponse = Value;
 /// The control server's per-request reply deadline.
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Reply deadline of `app.newVideoLayer`: decoding a long plate (54 frames of 4448 × 3096 is
-/// over 3 GiB) takes minutes, and a reply after [`REPLY_DEADLINE`] would tell the caller the
-/// load failed while it still completes.
+/// Reply deadline of the methods that move a whole plate: decoding one (54 frames of 4448 × 3096
+/// is over 3 GiB) or saving it to a network share takes minutes, and a reply after
+/// [`REPLY_DEADLINE`] would tell the caller it failed while it still completes.
 pub const FOOTAGE_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// The reply deadline of a control `method`: [`FOOTAGE_REPLY_DEADLINE`] for footage imports,
-/// [`REPLY_DEADLINE`] otherwise.
+/// The reply deadline of a control `method`: [`FOOTAGE_REPLY_DEADLINE`] for footage imports and
+/// saves, [`REPLY_DEADLINE`] otherwise.
 pub fn reply_deadline(method: &str) -> std::time::Duration {
-    if method == "app.newVideoLayer" { FOOTAGE_REPLY_DEADLINE } else { REPLY_DEADLINE }
+    if matches!(method, "app.newVideoLayer" | "app.replaceFootage" | "app.save") { FOOTAGE_REPLY_DEADLINE } else { REPLY_DEADLINE }
 }
 
 /// The error the transport thread returns when a dispatched command gave no reply within
@@ -199,6 +203,7 @@ pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest
     if let Some(gate) = app.services.automation_authorize {
         app.session.authorize = Some(gate);
     }
+    crate::timeline_ui::pin_playhead(app);
     let outcome = dispatch(app, ctx, req);
     app.session.authorize = saved;
     outcome
@@ -212,6 +217,7 @@ pub(super) const METHODS: &[&str] = &[
     "app.newVideoLayer",
     "app.open",
     "app.quit",
+    "app.replaceFootage",
     "app.save",
     "engine.commands",
     "engine.execute",

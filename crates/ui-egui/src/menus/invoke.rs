@@ -128,6 +128,10 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
     if let Some(r) = crate::tool_reset::invoke(app, id, params) {
         return Some(r);
     }
+    // A merge that would drop a video layer's frames asks first, and so does Delete Timeline.
+    if let Some(r) = crate::video_prompt::intercept(app, id, params) {
+        return Some(r);
+    }
     // A filter on a type layer asks to rasterize it first (#4303).
     if let Some(r) = crate::rasterize_prompt::intercept_filter(app, id, params) {
         return Some(r);
@@ -315,6 +319,13 @@ fn invoke_file_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, 
                             let doc = d.doc.id;
                             crate::disk_change_prompt::intercept(app, doc, &path, false, crate::FormatChoices::default())
                                 .unwrap_or_else(|| app.save_in_place(path, crate::FormatChoices::default()))
+                        }
+                        // Its own file can't hold the timeline: .pcraft, a flattened copy or nothing.
+                        Some((false, path, d)) if crate::video_prompt::loses_frames(&d.doc, &path) => {
+                            match crate::video_prompt::intercept_save(app, &path, choices) {
+                                Some(r) => r,
+                                None => app.save_dialog_flow(None, choices, true),
+                            }
                         }
                         Some((false, path, d)) if photocraft_engine::file_cmds::saves_in_place(&path) => {
                             // Its own file is layered but can't hold what the document has now.
@@ -925,10 +936,13 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.history = history;
     p.properties = props;
     p.character = app.ui.workspace == "Graphic and Web";
-    // Timeline is a floating panel, not a dock group. Showing it does not create or edit
-    // a document timeline; changing away from Motion closes it just like its Close button.
+    // Timeline is not a dock group: it docks along the bottom by itself. Showing it does not
+    // create or edit a document timeline; changing away from Motion closes it just like its
+    // Close button.
     app.ui.timeline.open = app.ui.workspace == "Motion";
-    if !app.ui.timeline.open {
+    if app.ui.timeline.open {
+        app.ui.timeline.docked = true;
+    } else {
         app.ui.timeline.playing = false;
     }
 }

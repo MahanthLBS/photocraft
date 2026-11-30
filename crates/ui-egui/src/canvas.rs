@@ -396,7 +396,8 @@ fn paint_canvas(
     let mut on_gpu = false;
     // A flipped or pixel-aspect-corrected view draws through the CPU path (the GPU canvas shader
     // has no mirroring or non-square pixels). Rotation stays on the GPU: it is a view uniform.
-    let gpu_ok = crate::gpu_canvas::gpu_view_ok(flip, view.rotation, aspect);
+    // Reduced-resolution playback draws the frames' reduced copies there too.
+    let gpu_ok = crate::gpu_canvas::gpu_view_ok(flip, view.rotation, aspect) && crate::timeline_ui::onion::playback_factor(app, idx) == 1;
     if app.gpu.is_some() {
         if gpu_ok {
             crate::render_path::view_ok(app, doc.id.0);

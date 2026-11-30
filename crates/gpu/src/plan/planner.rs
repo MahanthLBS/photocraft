@@ -240,7 +240,7 @@ impl<'a> Planner<'a> {
                 j += 1;
             }
             let clipped = &layers[i + 1..j];
-            if base.visible {
+            if base.shown() {
                 backdrop = self.layer(base, clipped, backdrop)?;
                 if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, photocraft_compose::adjustment_quantum(self.cx.depth)) {
                     // compose: adjustment results are rounded to the document's depth.
@@ -400,13 +400,13 @@ impl<'a> Planner<'a> {
 
     fn layer_plain(&mut self, layer: &'a Layer, clipped: &'a [Layer], backdrop: Slot) -> Result<Slot, Unsupported> {
         let opacity = layer.opacity * layer.fill_opacity;
-        let visible_clipped: Vec<&'a Layer> = clipped.iter().filter(|c| c.visible).collect();
+        let visible_clipped: Vec<&'a Layer> = clipped.iter().filter(|c| c.shown()).collect();
 
         // Below 100% fill a pass-through group renders isolated (as the CPU compositor does), and
         // so does one that is the base of a clipping group and holds an adjustment layer, or one
         // with Blend If (#9554).
         let clip_base_adjusts = !visible_clipped.is_empty()
-            && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
+            && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.shown() && matches!(c.content, LayerContent::Adjustment(_))));
         if let LayerContent::Group(g) = &layer.content
             && layer.frame.is_none()
             && layer.blend == BlendMode::PassThrough

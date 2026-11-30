@@ -105,8 +105,14 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
         && app.ui.dialogs.is_empty()
         && app.discard.is_none()
         && !crate::crop_ui::blocks(app, id);
-    if !continuation && !crate::menus::modal_allows(app, id) {
-        return err("command is unavailable while a modal dialog is open");
+    if !continuation && !crate::menus::modal_allows(app, id) && !(req.method == "engine.execute" && reads_only(id, &params)) {
+        let title = modal_title(app);
+        return Outcome::Done(json!({
+            "ok": false,
+            "error": format!("command is unavailable while a modal dialog is open ({title})"),
+            "code": "modalOpen",
+            "dialog": title,
+        }));
     }
     if let Some(authorize) = app.services.automation_command.as_ref()
         && let Err(error) = authorize(id, &params)
@@ -128,6 +134,44 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
         });
     }
     run_waiting(app, wait, |app| crate::menus::invoke(app, ctx, id, params))
+}
+
+/// Commands that only report state, which answer while a modal dialog is open: a pipeline asking
+/// what is open must not read a dialog as "nothing".
+const READ_ONLY: &[&str] = &[
+    "channel.list",
+    "command.list",
+    "document.inspect",
+    "document.pixel",
+    "jobs.list",
+    "layer.list",
+    "session.inspect",
+    "timeline.info",
+];
+
+/// Whether `id` with `params` changes nothing. `file.fileInfo` reads without fields to set.
+fn reads_only(id: &str, params: &Value) -> bool {
+    let bare = params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty);
+    READ_ONLY.contains(&id) || (id == "file.fileInfo" && bare)
+}
+
+/// The title of the modal dialog in the way.
+fn modal_title(app: &PhotocraftApp) -> String {
+    if let Some(d) = app.ui.dialogs.last() {
+        return crate::dialogs::title(d);
+    }
+    if let Some((kind, _)) = &app.ui.shell.dialog {
+        return crate::workspace_ui::title(kind).to_string();
+    }
+    if app.discard.is_some() {
+        return "Unsaved Changes".into();
+    }
+    let workspace = if app.camera_raw.is_some() { Some("filter.cameraRaw") } else { crate::distort_ui::modal_workspace(app) };
+    match workspace.and_then(photocraft_engine::commands::find) {
+        Some(spec) => spec.label.trim_end_matches('…').to_string(),
+        None if app.ui.layers_panel_dialog.is_some() => "Layers Panel Options".into(),
+        None => "dialog".into(),
+    }
 }
 
 fn jobs_cancel(app: &mut PhotocraftApp, p: &Value) -> Outcome {
@@ -1581,6 +1625,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
             ok(Value::Null)
         }
         "app.newVideoLayer" => app_new_video_layer(app, p),
+        "app.replaceFootage" => app_replace_footage(app, p),
         // The footage memory limit `app.newVideoLayer` applies, and where it comes from.
         "app.footageBudget" => ok(photocraft_engine::footage_budget_info(&app.session)),
         // Clicks on the launching integration's menu (`--host-menu`) since the last call.
@@ -1622,6 +1667,15 @@ fn app_new_video_layer(app: &mut PhotocraftApp, p: &Value) -> Outcome {
     };
     let mut read_bytes = |path: &str| read(path).map(|r| r.bytes);
     wrap(photocraft_engine::new_video_layer_from_reader(&mut app.session, p, &mut read_bytes).map_err(|e| e.to_string()))
+}
+
+/// The `app.replaceFootage` control method: Replace Footage on a video layer, read the same way.
+fn app_replace_footage(app: &mut PhotocraftApp, p: &Value) -> Outcome {
+    let Some(read) = app.services.automation_read.as_mut() else {
+        return err("automation read authority is not configured");
+    };
+    let mut read_bytes = |path: &str| read(path).map(|r| r.bytes);
+    wrap(photocraft_engine::replace_footage_from_reader(&mut app.session, p, &mut read_bytes).map_err(|e| e.to_string()))
 }
 
 /// The `app.open` control method: opens a path through the configured automation read

@@ -23,7 +23,7 @@ pub(crate) fn composite_stack_at(layers: &[Layer], backdrop: &mut Buffer, cx: &C
             j += 1;
         }
         let clipped = &layers[i + 1..j];
-        if base.visible {
+        if base.shown() {
             let ko = advanced::knockout_target(base, floor.as_ref(), backdrop.rect, cx, scope);
             composite_layer(base, clipped, backdrop, cx, ko.as_deref(), scope);
             if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, adjustment_quantum(cx.depth)) {
@@ -120,7 +120,7 @@ pub fn occludes_below(layer: &Layer, mode: photocraft_color::ColorMode) -> bool 
     let cached = layer.fill_cache.as_ref().is_some_and(|c| c.fill == *f);
     opaque
         && !cached
-        && layer.visible
+        && layer.shown()
         && !layer.clipped
         && layer.blend == photocraft_color::BlendMode::Normal
         && layer.opacity >= 1.0
@@ -360,8 +360,8 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     // while such a group's blend modes still reach the backdrop (passthrough_clipping_mask_blendmode).
     // A group with Blend If renders isolated too: an adjustment inside it no longer changes the
     // layers beneath (#9554).
-    let clip_base_adjusts = clipped.iter().any(|c| c.visible)
-        && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
+    let clip_base_adjusts = clipped.iter().any(|c| c.shown())
+        && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.shown() && matches!(c.content, LayerContent::Adjustment(_))));
     if let LayerContent::Group(g) = &layer.content
         && layer.frame.is_none()
         && layer.blend == BlendMode::PassThrough
@@ -371,7 +371,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         && !blend_if_active(layer, cx.mode)
     {
         let needs_mix = opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some();
-        let has_clipped = clipped.iter().any(|c| c.visible);
+        let has_clipped = clipped.iter().any(|c| c.shown());
         // Children can draw directly unless mixing or clipping needs the original backdrop.
         let before = (needs_mix || has_clipped).then(|| backdrop.clone());
         composite_stack_at(&g.children, backdrop, cx, scope.pass_through());
@@ -490,7 +490,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         && let Some(s) = layer.surface()
         && layer.blend == BlendMode::Normal
         && opacity >= 1.0
-        && !clipped.iter().any(|c| c.visible)
+        && !clipped.iter().any(|c| c.shown())
         && layer.mask.is_none()
         && layer.vector_mask.is_none()
         && text_gamma(layer) == 1.0
@@ -552,7 +552,7 @@ pub fn text_gamma(layer: &Layer) -> f32 {
 /// above the clipped layers, so the base content is the fill alone and the stroke is laid on top
 /// after clipping. See [`split_parts`].
 fn shape_parts(layer: &Layer, clipped: &[Layer], rect: Rect, cx: &Ctx) -> Option<(Buffer, Buffer, Option<Vec<f32>>)> {
-    if !clipped.iter().any(|c| c.visible) {
+    if !clipped.iter().any(|c| c.shown()) {
         return None;
     }
     split_parts(layer, rect, cx)

@@ -1057,7 +1057,7 @@ fn gpu_display_luts_are_per_display() {
     assert_eq!((gpu.display_lut_signature(key, 1), gpu.display_lut_signature(key, 4)), (Some(s1), Some(s4)));
     assert!(gpu.has_display_lut(key, 4));
     // The shared texture's key is the same for both displays.
-    assert_eq!(texture_key(canvas_display(&app, &doc, Some(1)).0.as_deref()), texture_key(canvas_display(&app, &doc, Some(4)).0.as_deref()));
+    assert_eq!(texture_key(&app, doc.id, canvas_display(&app, &doc, Some(1)).0.as_deref()), texture_key(&app, doc.id, canvas_display(&app, &doc, Some(4)).0.as_deref()));
 }
 
 /// The navigator's update after an edit (its image with the edit's damage, grown by the
@@ -2310,6 +2310,114 @@ fn brush_drag_shows_the_real_stroke_and_commits_it() {
     let doc = app.session.documents()[0].doc.clone();
     assert!(app.live_stroke.is_none() && display_doc(&mut app, 0).1 == 0);
     assert_eq!((alpha(&doc, 40, 30), alpha(&doc, 40, 38)), (alpha(&shown, 40, 30), alpha(&shown, 40, 38)), "commit matches the preview");
+}
+
+/// Frame changes, strokes and edits in any order, with the canvas drawn at any of them: what a
+/// canvas cache shows after redrawing only its damage is always the document's current frame.
+#[test]
+fn the_canvas_shows_the_current_frame_through_edits_and_frame_changes() {
+    struct Cache {
+        seen: (u64, u64),
+        px: Vec<[f32; 4]>,
+    }
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 48, "height": 48, "background": "white"})).unwrap();
+    app.run("timeline.create", json!({"duration": 5, "fps": 24.0})).unwrap();
+    app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+    for f in 0..5 {
+        app.run("timeline.setFrame", json!({"frame": f})).unwrap();
+        app.run("edit.fill", json!({"color": format!("#{0:02x}{0:02x}{0:02x}", 40 + 40 * f)})).unwrap();
+    }
+    app.run("tools.setBrush", json!({"brush": {"size": 6, "hardness": 1.0}})).unwrap();
+    app.ui.tool = Tool::Brush;
+    let draw = |app: &mut PhotocraftApp, cache: &mut Option<Cache>| {
+        let (doc, key) = display_doc(app, 0);
+        let st = &app.session.documents()[0];
+        let (revision, last) = (st.revision, (st.damage_from(), st.last_damage));
+        let dk = canvas_display(app, &doc, None).1;
+        let full = photocraft_compose::render(&doc, doc.bounds()).px;
+        let damage = cache.as_ref().and_then(|c| damage_since(app, 0, c.seen, (revision, key), dk, last));
+        let px = match (cache.take(), damage) {
+            (Some(mut c), Some(r)) => {
+                for (i, p) in c.px.iter_mut().enumerate() {
+                    if r.contains((i % 48) as i32, (i / 48) as i32) {
+                        *p = full[i];
+                    }
+                }
+                c.px
+            }
+            _ => full.clone(),
+        };
+        let current = doc.timeline.as_ref().unwrap().current;
+        assert!(px == full, "the canvas differs from frame {current}");
+        *cache = Some(Cache { seen: (revision, key ^ dk), px });
+    };
+    let m = egui::Modifiers::NONE;
+    let mut cache = None;
+    draw(&mut app, &mut cache);
+    let mut seed = 7u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    for _ in 0..300 {
+        match next(6) {
+            0 | 1 => {
+                app.run("timeline.setFrame", json!({"frame": next(5)})).unwrap();
+            }
+            2 => {
+                let (x, y) = (next(40) as f64, next(40) as f64);
+                tool_event(&mut app, ToolEvent::Down { x, y, pressure: 1.0 }, m);
+                for k in 1..4 {
+                    if next(2) == 0 {
+                        draw(&mut app, &mut cache);
+                    }
+                    // Asked to move mid-stroke, the playhead stays.
+                    if next(3) == 0 {
+                        assert!(app.run("timeline.nextFrame", json!({})).is_err());
+                    }
+                    tool_event(&mut app, ToolEvent::Move { x: x + 2.0 * f64::from(k), y, pressure: 1.0 }, m);
+                }
+                tool_event(&mut app, ToolEvent::Up { x: x + 6.0, y }, m);
+            }
+            3 => {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            4 => {
+                let _ = app.run("layer.translate", json!({"dx": next(5) as i64 - 2, "dy": 1}));
+            }
+            _ => {}
+        }
+        if next(3) != 0 {
+            draw(&mut app, &mut cache);
+        }
+    }
+    draw(&mut app, &mut cache);
+}
+
+/// A stroke drawn over one frame and committed when another is shown (whatever moved the playhead)
+/// redraws in full: its live pixels hold the first frame.
+#[test]
+fn a_stroke_committed_after_the_playhead_moved_redraws_everything() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 48, "height": 48})).unwrap();
+    app.run("timeline.create", json!({"duration": 5, "fps": 24.0})).unwrap();
+    app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+    app.ui.tool = Tool::Brush;
+    let m = egui::Modifiers::NONE;
+    tool_event(&mut app, ToolEvent::Down { x: 10.0, y: 10.0, pressure: 1.0 }, m);
+    tool_event(&mut app, ToolEvent::Move { x: 20.0, y: 10.0, pressure: 1.0 }, m);
+    let key = display_doc(&mut app, 0).1;
+    app.session.playhead_pinned = None;
+    app.session.execute("timeline.setFrame", json!({"frame": 3})).unwrap();
+    let moved = app.session.documents()[0].revision;
+    tool_event(&mut app, ToolEvent::Up { x: 20.0, y: 10.0 }, m);
+    let st = &app.session.documents()[0];
+    assert_eq!(st.revision, moved + 1);
+    let last = (st.damage_from(), st.last_damage);
+    let dk = canvas_display(&app, &st.doc.clone(), None).1;
+    let damage = damage_since(&app, 0, (moved, key ^ dk), (moved + 1, 0), dk, last);
+    assert!(damage.is_none_or(|r| r.contains_rect(&DRect::new(0, 0, 48, 48))), "{damage:?}");
 }
 
 /// #9329 PR C: Paste Into is three revisions; the canvas redraws what the whole command

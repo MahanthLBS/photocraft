@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use photocraft_doc::{Document, LayerContent, MAX_START_NUMBER, Timeline, VideoData};
+use photocraft_doc::{Document, Layer, LayerContent, MAX_START_NUMBER, Timeline, VideoData};
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
@@ -33,16 +33,35 @@ fn has_timeline(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
-/// Mutate the document timeline without a history step (navigation / metadata).
-fn with_timeline(s: &mut Session, f: impl FnOnce(&mut Option<Timeline>)) -> Result<Value> {
+/// Move the playhead: view state, so it adds no history step and leaves a clean document clean.
+fn navigate(s: &mut Session, f: impl FnOnce(&mut Timeline)) -> Result<Value> {
+    if let Some(why) = s.playhead_conflict() {
+        return Err(EngineError::Other(why));
+    }
+    with_timeline(s, true, f)
+}
+
+/// Change the timeline's settings without a history step.
+fn set_timeline(s: &mut Session, f: impl FnOnce(&mut Timeline)) -> Result<Value> {
+    if let Some(why) = s.playhead_conflict() {
+        return Err(EngineError::Other(why));
+    }
+    with_timeline(s, false, f)
+}
+
+fn with_timeline(s: &mut Session, playhead_only: bool, f: impl FnOnce(&mut Timeline)) -> Result<Value> {
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
     let generation = photocraft_raster::spill::read_error_generation();
     let before = Arc::clone(&st.doc);
     let mut doc = (*st.doc).clone();
     crate::video_cmds::store(&mut doc);
-    f(&mut doc.timeline);
     if let Some(t) = &mut doc.timeline {
+        f(t);
         t.clamp();
+    }
+    if playhead_only && before.timeline == doc.timeline {
+        // Already there: nothing to redraw, and nothing for a running job to notice.
+        return Ok(json!({ "timeline": timeline_json(&before, false) }));
     }
     crate::video_cmds::sync(&mut doc);
     // Storing and syncing video frames bypasses edit_with: apply the same scratch guard.
@@ -52,7 +71,11 @@ fn with_timeline(s: &mut Session, f: impl FnOnce(&mut Option<Timeline>)) -> Resu
     // this the canvas reused the previous command's damage (e.g. the empty area of a layer
     // selection) and redrew nothing while Play stepped the frame counter.
     st.last_damage = crate::layer_multi_cmds::step_damage(&before, &st.doc);
-    st.revision += 1;
+    if playhead_only {
+        st.bump_playhead();
+    } else {
+        st.revision += 1;
+    }
     let st = s.active().ok_or(EngineError::NoDocument)?;
     // Navigation replies leave out `tracks`: playback steps every frame, and `timeline.info` has them.
     Ok(json!({ "timeline": timeline_json(&st.doc, false) }))
@@ -82,14 +105,43 @@ pub(crate) fn fps_param(cmd: &str, p: &Value) -> Result<Option<f32>> {
         .ok_or_else(|| bad(cmd, format!("`fps` must be a number above 0 and at most {MAX_FPS}, got {v}")))
 }
 
+/// Create Video Timeline: as long and as fast as the document's video layers unless the caller
+/// says, 30 frames at 30 fps without any.
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let duration = duration_param("timeline.create", p)?.unwrap_or(30);
-    let fps = fps_param("timeline.create", p)?.unwrap_or(30.0);
-    with_timeline(s, |t| *t = Some(Timeline::new(duration, fps)))
+    let cmd = "timeline.create";
+    let duration = duration_param(cmd, p)?;
+    let fps = fps_param(cmd, p)?;
+    let start_number = start_number_param(cmd, p)?;
+    s.edit("Create Video Timeline", |doc, _| {
+        crate::video_cmds::store(doc);
+        let clips: Vec<&VideoData> = doc.walk().into_iter().filter_map(|(_, _, l)| l.video.as_ref()).collect();
+        let fps = fps.or_else(|| clips.first().map(|v| v.interpret_fps.unwrap_or(v.fps))).filter(|f| f.is_finite() && *f > 0.0 && *f <= MAX_FPS).unwrap_or(30.0);
+        let longest = clips.iter().map(|v| crate::video_cmds::clip_end(v, fps)).max();
+        let mut t = Timeline::new(duration.or(longest).unwrap_or(30).min(MAX_DURATION), fps);
+        if let Some(n) = start_number {
+            t.start_number = n;
+        }
+        doc.timeline = Some(t);
+        crate::video_cmds::sync(doc);
+        Ok(())
+    })?;
+    reply(s)
 }
 
 fn delete(s: &mut Session) -> Result<Value> {
-    with_timeline(s, |t| *t = None)
+    s.edit("Delete Timeline", |doc, _| {
+        crate::video_cmds::store(doc);
+        doc.timeline = None;
+        crate::video_cmds::sync(doc);
+        Ok(())
+    })?;
+    reply(s)
+}
+
+/// What every timeline command replies: `{timeline}`, without its tracks.
+fn reply(s: &Session) -> Result<Value> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    Ok(json!({ "timeline": timeline_json(&st.doc, false) }))
 }
 
 /// An optional whole-number frame index param (`frame`, `workStart`, `workEnd`).
@@ -149,28 +201,16 @@ impl At {
 fn set_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.setFrame";
     let at = At::param(cmd, p)?.ok_or_else(|| bad(cmd, "need `frame` (a timeline frame from 0) or `number` (a frame number, counted from `startNumber`)".into()))?;
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.current = at.frame(t);
-        }
-    })
+    navigate(s, |t| t.current = at.frame(t))
 }
 
 fn step(s: &mut Session, delta: i64) -> Result<Value> {
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.step(delta);
-        }
-    })
+    navigate(s, |t| t.step(delta))
 }
 
 /// First Frame / Last Frame.
 fn go_to_end(s: &mut Session, last: bool) -> Result<Value> {
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.current = if last { t.duration.saturating_sub(1) } else { 0 };
-        }
-    })
+    navigate(s, |t| t.current = if last { t.duration.saturating_sub(1) } else { 0 })
 }
 
 /// Set Start / Set End of Work Area at `frame` / `number`, else at the playhead. The other end
@@ -178,36 +218,26 @@ fn go_to_end(s: &mut Session, last: bool) -> Result<Value> {
 fn set_work_area_end(s: &mut Session, p: &Value, end: bool) -> Result<Value> {
     let cmd = if end { "timeline.setWorkAreaEnd" } else { "timeline.setWorkAreaStart" };
     let at = At::param(cmd, p)?;
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            let f = at.as_ref().map_or(t.current.min(t.duration.saturating_sub(1)), |a| a.frame(t));
-            if end {
+    set_timeline(s, |t| {
+        let f = at.as_ref().map_or(t.current.min(t.duration.saturating_sub(1)), |a| a.frame(t));
+        if end {
+            t.work_end = f + 1;
+            t.work_start = t.work_start.min(f);
+        } else {
+            t.work_start = f;
+            if t.work_end <= f {
                 t.work_end = f + 1;
-                t.work_start = t.work_start.min(f);
-            } else {
-                t.work_start = f;
-                if t.work_end <= f {
-                    t.work_end = f + 1;
-                }
             }
         }
     })
 }
 
 fn reset_work_area(s: &mut Session) -> Result<Value> {
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.reset_work_area();
-        }
-    })
+    set_timeline(s, Timeline::reset_work_area)
 }
 
 fn toggle_loop(s: &mut Session) -> Result<Value> {
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            t.loop_playback = !t.loop_playback;
-        }
-    })
+    set_timeline(s, |t| t.loop_playback = !t.loop_playback)
 }
 
 fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
@@ -218,31 +248,29 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     let work_end = frame_param(cmd, p, "workEnd")?;
     let start_number = start_number_param(cmd, p)?;
     let looping = bool_param(cmd, p, "loop")?;
-    with_timeline(s, |t| {
-        if let Some(t) = t {
-            if let Some(fps) = fps {
-                t.fps = fps;
+    set_timeline(s, |t| {
+        if let Some(fps) = fps {
+            t.fps = fps;
+        }
+        if let Some(d) = duration {
+            // A work area that reached the old end follows the new one, as in
+            // `video_cmds::grow_duration` (#4170); a shrink is left to `Timeline::clamp`.
+            if t.work_end >= t.duration {
+                t.work_end = d;
             }
-            if let Some(d) = duration {
-                // A work area that reached the old end follows the new one, as in
-                // `video_cmds::grow_duration` (#4170); a shrink is left to `Timeline::clamp`.
-                if t.work_end >= t.duration {
-                    t.work_end = d;
-                }
-                t.duration = d;
-            }
-            if let Some(ws) = work_start {
-                t.work_start = ws;
-            }
-            if let Some(we) = work_end {
-                t.work_end = we;
-            }
-            if let Some(n) = start_number {
-                t.start_number = n;
-            }
-            if let Some(l) = looping {
-                t.loop_playback = l;
-            }
+            t.duration = d;
+        }
+        if let Some(ws) = work_start {
+            t.work_start = ws;
+        }
+        if let Some(we) = work_end {
+            t.work_end = we;
+        }
+        if let Some(n) = start_number {
+            t.start_number = n;
+        }
+        if let Some(l) = looping {
+            t.loop_playback = l;
         }
     })
 }
@@ -254,8 +282,9 @@ fn info(s: &mut Session) -> Result<Value> {
 
 /// The document timeline as `timeline.info` reports it, `null` without one: `{fps, duration,
 /// current, workStart, workEnd (exclusive), time, startNumber, loop}`, and with `tracks` one
-/// entry per video layer, top layer first: `{layerId, name, visible, frames, start, altered}`,
-/// `altered` being the timeline frames Restore Frame would change.
+/// entry per video layer, top layer first: `{layerId, name, visible, frames, start, end, trimIn,
+/// trimOut, altered}`. `start` and `end` (exclusive) are the timeline frames its clip covers, which
+/// may begin before the timeline; `altered` the timeline frames Restore Frame would change.
 pub fn timeline_json(doc: &Document, tracks: bool) -> Value {
     let Some(t) = &doc.timeline else { return Value::Null };
     let mut v = json!({
@@ -269,45 +298,45 @@ pub fn timeline_json(doc: &Document, tracks: bool) -> Value {
         "loop": t.loop_playback,
     });
     if tracks {
-        v["tracks"] = Value::Array(video_tracks(doc, t.current));
+        v["tracks"] = Value::Array(video_tracks(doc, t));
     }
     v
 }
 
-fn video_tracks(doc: &Document, current: usize) -> Vec<Value> {
+fn video_tracks(doc: &Document, t: &Timeline) -> Vec<Value> {
     doc.walk()
         .into_iter()
         .rev()
         .filter_map(|(_, _, l)| {
             let v = l.video.as_ref()?;
-            let live = match &l.content {
-                LayerContent::Raster(s) => Some(s),
-                _ => None,
-            };
+            let span = v.span(t.fps);
             Some(json!({
                 "layerId": l.id.0,
                 "name": l.name,
                 "visible": l.visible,
                 "frames": v.len(),
-                // Video layers start on the timeline's first frame.
-                "start": 0,
-                "altered": altered_frames(v, live, current),
+                "start": span.start,
+                "end": span.end,
+                "trimIn": v.trim_in,
+                "trimOut": v.trim_out,
+                "altered": altered_timeline_frames(doc, l),
             }))
         })
         .collect()
 }
 
-/// The frames of a video layer Restore Frame would change: painted over their footage, or on a
-/// blank video layer painted at all. The frame at the playhead is read from `live`, the layer's
-/// content, which holds paint not yet stored back in the frame (`video_cmds::store`).
-pub fn altered_frames(v: &VideoData, live: Option<&Surface>, current: usize) -> Vec<usize> {
-    let at = current.min(v.frames.len().saturating_sub(1));
-    let live = live.filter(|_| v.show_altered || v.original_frames.is_none());
+/// The footage frames of a video layer Restore Frame would change: painted over their footage, or
+/// on a blank video layer painted at all.
+pub fn altered_frames(v: &VideoData) -> Vec<usize> {
+    altered_with(v, None)
+}
+
+fn altered_with(v: &VideoData, live: Option<(usize, &Surface)>) -> Vec<usize> {
     v.frames
         .iter()
         .enumerate()
         .filter(|&(i, frame)| {
-            let shown = if i == at { live.unwrap_or(frame) } else { frame };
+            let shown = live.filter(|(at, _)| *at == i).map_or(frame, |(_, s)| s);
             match v.original_frames.as_ref().and_then(|o| o.get(i)) {
                 Some(original) => !same_pixels(shown, original),
                 // Restore Frame leaves a blank frame.
@@ -316,6 +345,25 @@ pub fn altered_frames(v: &VideoData, live: Option<&Surface>, current: usize) -> 
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The painted footage frames of a layer's clip as the document holds it: the one at the playhead
+/// is read from the layer's content, which holds paint not yet stored back in the frame
+/// (`video_cmds::store`).
+pub fn altered_source_frames(doc: &Document, l: &Layer) -> Vec<usize> {
+    let Some(v) = &l.video else { return Vec::new() };
+    let live = match &l.content {
+        LayerContent::Raster(s) if !crate::video_cmds::shows_original(v) => crate::video_cmds::source_frame(v, crate::video_cmds::clock(doc)).map(|at| (at, s)),
+        _ => None,
+    };
+    altered_with(v, live)
+}
+
+/// [`altered_source_frames`] as timeline frames: the painted frames the clip shows, where it shows
+/// them.
+pub fn altered_timeline_frames(doc: &Document, l: &Layer) -> Vec<usize> {
+    let (Some(v), Some(t)) = (&l.video, &doc.timeline) else { return Vec::new() };
+    altered_source_frames(doc, l).into_iter().flat_map(|f| v.frames_showing(f, t.fps, t.duration)).collect()
 }
 
 /// Whether two surfaces hold the same pixels. Footage frames share their tiles with the original
@@ -336,8 +384,26 @@ macro_rules! spec {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("timeline.create", "Create Video Timeline", r#"{duration?:30, fps?:30} → {timeline}"#, has_doc, |s, p| create(s, p)),
-        spec!("timeline.delete", "Delete Timeline", "{} → {timeline:null}", has_timeline, |s, _| delete(s)),
+        CommandSpec {
+            id: "timeline.create",
+            label: "Create Video Timeline",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"duration":frames? (default: the longest video layer's end, else 30), "fps":number? (default: the video layers', else 30), "startNumber":int?} → {timeline}"#,
+            enabled: has_doc,
+            journal: true,
+            run: create,
+        },
+        CommandSpec {
+            id: "timeline.delete",
+            label: "Delete Timeline",
+            menu: &[],
+            shortcut: None,
+            params: "{} → {timeline:null}",
+            enabled: has_timeline,
+            journal: true,
+            run: |s, _| delete(s),
+        },
         spec!("timeline.setFrame", "Go to Frame", r#"{"frame":index?, "number":frameNumber?} → {timeline}"#, has_timeline, |s, p| set_frame(s, p)),
         spec!("timeline.nextFrame", "Next Frame", "{} → {timeline}", has_timeline, |s, _| step(s, 1)),
         spec!("timeline.previousFrame", "Previous Frame", "{} → {timeline}", has_timeline, |s, _| step(s, -1)),

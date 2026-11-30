@@ -1,7 +1,11 @@
 //! Photoshop refuses to paint on or move a hidden layer (#571): the painting and retouching
 //! tools, the Paint Bucket, the Gradient and the Move tool stop with "the target layer is hidden"
-//! instead of changing pixels nobody can see. A layer inside a hidden group is hidden too. An
-//! alpha channel or Quick Mask target has no layer, so it is never refused.
+//! instead of changing pixels nobody can see. A layer inside a hidden group is hidden too, and so
+//! is a still layer with the playhead outside its frame range. An alpha channel or Quick Mask
+//! target has no layer, so it is never refused.
+//!
+//! Painting on a video layer that shows its original footage, or with the playhead outside its
+//! clip, is refused the same way: no frame would keep the paint ([`crate::edit_refusal`]).
 
 use photocraft_doc::{Document, LayerId};
 use serde_json::Value;
@@ -38,7 +42,7 @@ const GATED: &[&str] = &[
 
 /// Is the layer shown: it and every group around it visible.
 fn shown(doc: &Document, id: LayerId) -> bool {
-    doc.path_of(id).is_some_and(|path| (1..=path.len()).all(|n| path.get(..n).and_then(|p| doc.layer_at(p)).is_some_and(|l| l.visible)))
+    doc.path_of(id).is_some_and(|path| (1..=path.len()).all(|n| path.get(..n).and_then(|p| doc.layer_at(p)).is_some_and(|l| l.shown())))
 }
 
 /// Why command `id` with `params` must not run: its target layer is hidden. `None` for other
@@ -53,7 +57,15 @@ pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
     }
     let st = s.active()?;
     let layer = crate::commands::layer_param(s, &params).ok()?;
-    (st.doc.layer(layer).is_some() && !shown(&st.doc, layer)).then_some(HIDDEN)
+    let target = st.doc.layer(layer)?;
+    if !shown(&st.doc, layer) {
+        return Some(HIDDEN);
+    }
+    // Moving a clip moves every frame of it, whatever the playhead shows; a mask isn't footage.
+    if id == "layer.translate" || params.get("target").and_then(Value::as_str) == Some("mask") {
+        return None;
+    }
+    crate::edit_refusal(&st.doc, target)
 }
 
 #[cfg(test)]

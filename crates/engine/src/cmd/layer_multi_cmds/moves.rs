@@ -104,6 +104,33 @@ pub(crate) fn move_layers(doc: &mut Document, before: &Document, moves: &[(Layer
     Ok(())
 }
 
+/// [`move_layers`] with a video layer's other frames left where they are: only the frame at the
+/// playhead moves, as a paint edit would.
+fn move_current_frame(doc: &mut Document, before: &Document, moves: &[(LayerId, i32, i32)]) -> Result<()> {
+    fn video(l: &Layer, out: &mut Vec<(LayerId, photocraft_doc::VideoData)>) {
+        if let Some(v) = &l.video {
+            out.push((l.id, v.clone()));
+        }
+        for c in l.children().unwrap_or_default() {
+            video(c, out);
+        }
+    }
+    let mut kept = Vec::new();
+    for (id, ..) in moves {
+        if let Some(l) = doc.layer(*id) {
+            video(l, &mut kept);
+        }
+    }
+    move_layers(doc, before, moves)?;
+    for (id, v) in kept {
+        if let Some(l) = doc.layer_mut(id) {
+            l.video = Some(v);
+        }
+    }
+    crate::video_cmds::store(doc);
+    Ok(())
+}
+
 /// Does a move aimed at the layer mask (`"target":"mask"`) move `l`'s mask alone? Only an
 /// unlinked mask does (the chain off); a linked one moves with its layer, as in Photoshop.
 pub fn moves_mask_alone(l: &Layer) -> bool {
@@ -140,6 +167,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let carry = flag("selection")?;
     let nest = flag("nest")?;
+    let one_frame = flag("currentFrame")?;
     if dx == 0 && dy == 0 {
         return Ok(Value::Null);
     }
@@ -160,7 +188,14 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::NoLayer(roots[0]));
         }
         let moves: Vec<_> = ids.iter().map(|&id| (id, dx, dy)).collect();
-        move_layers(doc, &before, &moves)?;
+        // A video layer moves as a whole, every frame of it: the paint on this one goes along.
+        crate::video_cmds::store(doc);
+        if one_frame {
+            move_current_frame(doc, &before, &moves)?;
+        } else {
+            move_layers(doc, &before, &moves)?;
+            crate::video_cmds::sync(doc);
+        }
         // In the same step, so Undo takes the move and the change of board back together.
         let nested = if nest { auto_nest(doc, &ids) } else { Vec::new() };
         for id in alone {

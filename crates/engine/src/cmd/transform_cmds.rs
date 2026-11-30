@@ -561,6 +561,13 @@ fn apply_transform(
             }
         }
     }
+    // Every frame of a video layer transforms, not just the one it shows; with a selection only
+    // pixels of this frame move, as painting does.
+    if doc_sel.is_none()
+        && let Some(v) = &mut l.video
+    {
+        crate::video_cmds::map_frames(v, |f| warp_surface_with(f, f.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled))?;
+    }
     if let Some(m) = l.mask.as_mut()
         && m.linked
     {
@@ -641,6 +648,7 @@ pub(crate) fn transform_by(doc: &mut Document, id: LayerId, affine: Affine, inte
 /// Perspective results aren't: their smart object keeps the full projective placement).
 pub(crate) fn transform_by_map(doc: &mut Document, id: LayerId, h: &Homography, affine: Option<Affine>, interp: Interp) -> Result<()> {
     let group = group_locks(doc, id);
+    crate::video_cmds::store(doc);
     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
     // Price the smart object caches before they are taken: the fallback warp below isn't budgeted.
     check_layer_budget(None, l, h)?;
@@ -1002,6 +1010,8 @@ fn transform_doc(
         let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
         check_layer_budget(layer_sel(l), l, h)?;
     }
+    // A video layer's frames transform with it: the paint on this one goes along.
+    crate::video_cmds::store(doc);
     let mut taken = Vec::new();
     for &id in ids {
         let group = group_locks(doc, id);
@@ -1027,6 +1037,12 @@ fn transform_doc(
         if let Some(sel) = &doc.selection {
             doc.selection = Some(warp_gray(sel, h, Interp::Bilinear)?).filter(|s| !s.content_bounds().is_empty());
         }
+    }
+    if sel.is_none() {
+        crate::video_cmds::sync(doc);
+    } else {
+        // Only this frame's pixels moved.
+        crate::video_cmds::store(doc);
     }
     Ok(())
 }

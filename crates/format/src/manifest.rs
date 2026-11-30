@@ -163,6 +163,24 @@ pub struct VideoDataM {
     pub fps: f32,
     #[serde(default)]
     pub show_altered: bool,
+    /// Where the clip sits on the timeline, its trims and the rate it was interpreted at; files
+    /// saved before them hold untrimmed clips that start on the first frame.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start: i64,
+    #[serde(default, skip_serializing_if = "is_no_trim")]
+    pub trim_in: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_out: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpret_fps: Option<f32>,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_no_trim(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +244,9 @@ pub struct LayerM {
     pub advanced: photocraft_doc::AdvancedBlending,
     #[serde(default)]
     pub video: Option<VideoDataM>,
+    /// The timeline frames the layer shows on (missing = every frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_range: Option<photocraft_doc::FrameRange>,
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,

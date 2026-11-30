@@ -122,6 +122,10 @@ fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifes
         source: v.source.clone(),
         fps: v.fps,
         show_altered: v.show_altered,
+        start: v.start,
+        trim_in: v.trim_in,
+        trim_out: v.trim_out,
+        interpret_fps: v.interpret_fps,
     }
 }
 
@@ -228,6 +232,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         blend_if: l.blend_if.clone(),
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
+        frame_range: l.frame_range,
         xmp: l.xmp.as_deref().map(str::to_string),
     }
 }
@@ -342,7 +347,18 @@ impl Loader<'_> {
             return Err(FormatError::corrupt("video original frame count differs from edited frame count"));
         }
         let original_frames = m.original_frames.as_ref().map(|source| source.iter().map(|f| self.surface(f)).collect::<Result<Vec<_>>>()).transpose()?;
-        Ok(photocraft_doc::VideoData { frames, original_frames, source: m.source.clone(), fps: m.fps, show_altered: m.show_altered })
+        let (start, interpret_fps) = (m.start.clamp(-photocraft_doc::MAX_CLIP_START, photocraft_doc::MAX_CLIP_START), m.interpret_fps);
+        Ok(photocraft_doc::VideoData {
+            frames,
+            original_frames,
+            source: m.source.clone(),
+            fps: m.fps,
+            show_altered: m.show_altered,
+            start,
+            trim_in: m.trim_in,
+            trim_out: m.trim_out,
+            interpret_fps,
+        })
     }
 
     fn surface(&mut self, m: &SurfaceM) -> Result<Surface> {
@@ -590,6 +606,8 @@ impl Loader<'_> {
             blend_if: m.blend_if.clone(),
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
+            frame_range: m.frame_range,
+            off_frame: false,
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }

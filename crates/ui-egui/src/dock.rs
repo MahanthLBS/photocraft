@@ -339,7 +339,7 @@ pub(crate) fn close_tab(app: &mut PhotocraftApp, g: Group, tab: usize, pro: bool
 
 /// What `prefs.panelLayout` holds: the live layout and open panels.
 pub(crate) fn snapshot(app: &PhotocraftApp) -> Value {
-    let mut layout = json!({"workspace": app.ui.workspace, "panels": app.ui.panels, "dockTabs": app.ui.dock_tabs, "dock": app.ui.dock, "timelineOpen": app.ui.timeline.open, "docking": app.ui.docking, "dockingReturns": app.ui.docking_returns, "dockingCollapsed": app.ui.docking_collapsed});
+    let mut layout = json!({"workspace": app.ui.workspace, "panels": app.ui.panels, "dockTabs": app.ui.dock_tabs, "dock": app.ui.dock, "timelineOpen": app.ui.timeline.open, "timelineDocked": app.ui.timeline.docked, "docking": app.ui.docking, "dockingReturns": app.ui.docking_returns, "dockingCollapsed": app.ui.docking_collapsed});
     keep_newer(app, &mut layout);
     layout
 }
@@ -529,6 +529,8 @@ pub fn apply(app: &mut PhotocraftApp, v: &Value) {
     }
     crate::panel_docking::sync_visibility(app);
     app.ui.timeline.open = v.get("timelineOpen").and_then(Value::as_bool).unwrap_or(false);
+    // Layouts saved before the panel could dock show it docked, as it is by default.
+    app.ui.timeline.docked = v.get("timelineDocked").and_then(Value::as_bool).unwrap_or(true);
     if !app.ui.timeline.open {
         app.ui.timeline.playing = false;
     }

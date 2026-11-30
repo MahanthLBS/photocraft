@@ -21,7 +21,7 @@ pub fn layer_bounds(layer: &Layer, canvas: Rect) -> Rect {
     }
     match &layer.content {
         LayerContent::Group(g) if g.artboard.is_some() => g.artboard.as_ref().map_or(Rect::EMPTY, |a| a.rect),
-        LayerContent::Group(g) => g.children.iter().filter(|c| c.visible).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
+        LayerContent::Group(g) => g.children.iter().filter(|c| c.shown()).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
             let b = layer_bounds(c, canvas);
             if b.is_empty() {
                 acc
@@ -77,7 +77,7 @@ pub fn effect_source_bounds(layer: &Layer, canvas: Rect) -> Rect {
     match &layer.content {
         // A Frame's stroke is part of the group's content its effects are built from.
         LayerContent::Group(g) if g.artboard.is_none() && !advanced::shapeless(layer) => {
-            g.children.iter().filter(|c| c.visible).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
+            g.children.iter().filter(|c| c.shown()).fold(frame_stroke_bounds(layer, canvas), |acc, c| {
                 let m = if effects::has_effects(c) { effects::margin(c) } else { 0 };
                 let b = effect_source_bounds(c, canvas);
                 let b = if b.is_empty() { b } else { b.inflate(m) };
@@ -182,7 +182,7 @@ pub fn relayout_damage(a: &Document, b: &Document) -> Rect {
         }
     };
     for (_, _, y) in b.walk() {
-        if !y.visible || !effects::spans_frame(y) {
+        if !y.shown() || !effects::spans_frame(y) {
             continue;
         }
         let Some(x) = a.layer(y.id) else { continue };
@@ -387,7 +387,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
             // effects are built past the canvas).
             let near = canvas.inflate(m);
             let mut acc = frame_stroke_bounds(layer, near);
-            for c in g.children.iter().filter(|c| c.visible) {
+            for c in g.children.iter().filter(|c| c.shown()) {
                 let b = composite_bounds(c, near)?;
                 if !b.is_empty() {
                     acc = if acc.is_empty() { b } else { acc.union(&b) };
@@ -553,7 +553,7 @@ fn adjustment_mask_bounds(layer: &Layer) -> Option<Rect> {
 /// pass-through group into the list holding it; `None` when any may draw anywhere.
 fn beneath(layers: &[Layer], k: usize, ancestors: &Ancestors, canvas: Rect) -> Option<Rect> {
     let mut acc = Rect::EMPTY;
-    for l in layers.get(..k)?.iter().filter(|l| l.visible) {
+    for l in layers.get(..k)?.iter().filter(|l| l.shown()) {
         acc = join(acc, composite_bounds(l, canvas)?);
     }
     if let Some((&(outer, g), rest)) = ancestors.split_last()
@@ -617,7 +617,7 @@ pub fn layer_change_bounds(doc: &Document, id: photocraft_doc::LayerId) -> Optio
 /// by their reach.
 pub fn transparent_outside(layer: &Layer) -> bool {
     match &layer.content {
-        LayerContent::Group(g) => g.children.iter().filter(|c| c.visible).all(transparent_outside),
+        LayerContent::Group(g) => g.children.iter().filter(|c| c.shown()).all(transparent_outside),
         // Fill layers cover the canvas (their bounds); adjustments draw nothing of their own.
         LayerContent::Fill(_) | LayerContent::Adjustment(_) => true,
         _ => layer.surface().is_none_or(|s| s.format().alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0)),

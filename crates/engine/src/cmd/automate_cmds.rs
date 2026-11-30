@@ -602,7 +602,7 @@ fn contact_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if flatten {
-            s.execute("layer.flattenImage", json!({}))?;
+            s.execute("layer.flattenImage", json!({"videoLayers": crate::video_merge::CURRENT_FRAME}))?;
         }
         docs.push(idx);
     }

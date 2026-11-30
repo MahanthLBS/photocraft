@@ -373,6 +373,13 @@ pub(crate) fn encode(src: &Image, plan: Plan, opts: &EncodeOptions) -> Result<Ve
                 list.push(AnyChannel::new(*n, FlatSamples::F16(v)));
             }
         }
+        SampleType::F32 if opts.exr_half => {
+            let s = img.to_f32_samples().unwrap_or_default();
+            for (ci, n) in names.iter().enumerate() {
+                let v: Vec<f16> = s.iter().skip(ci).step_by(nc).map(|v| f16::from_f32(*v)).collect();
+                list.push(AnyChannel::new(*n, FlatSamples::F16(v)));
+            }
+        }
         SampleType::F32 => {
             let s = img.to_f32_samples().unwrap_or_default();
             for (ci, n) in names.iter().enumerate() {

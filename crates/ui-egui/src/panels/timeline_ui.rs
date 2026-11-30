@@ -9,13 +9,19 @@
 //! timeline the same way. Render Video… runs File › Export › Render Video… in the range and format
 //! chosen next to it.
 
-use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{DocId, LayerContent, LayerId, Timeline};
+use egui::{Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use photocraft_doc::{DocId, LayerId, Timeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
+
+mod clips;
+pub mod onion;
+pub mod render_ui;
+
+pub use onion::{OnionSkin, PlaybackResolution};
 
 /// The image format Render Video writes each frame in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,28 +56,107 @@ pub enum RenderRange {
     WorkArea,
     /// Every frame of the timeline.
     All,
+    /// From one frame number to another, set in Render Video's settings.
+    Custom,
 }
 
 impl RenderRange {
-    pub const OPTIONS: [(RenderRange, &'static str); 2] = [(RenderRange::WorkArea, "Work Area"), (RenderRange::All, "All Frames")];
+    pub const OPTIONS: [(RenderRange, &'static str); 3] =
+        [(RenderRange::WorkArea, "Work Area"), (RenderRange::All, "All Frames"), (RenderRange::Custom, "Custom")];
 
-    /// The `range` param of `file.export.renderVideo`.
+    /// The `range` param of `file.export.renderVideo` (a custom range is its `from` and `to`).
     pub fn param(self) -> &'static str {
         match self {
-            RenderRange::WorkArea => "workArea",
+            RenderRange::WorkArea | RenderRange::Custom => "workArea",
             RenderRange::All => "all",
         }
     }
 }
 
+/// How the ruler and the frame field count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Numbers {
+    /// From the timeline's start number (1001 for a plate).
+    #[default]
+    Plate,
+    /// From 1.
+    OneBased,
+    /// Hours, minutes, seconds and frames.
+    Timecode,
+}
+
+impl Numbers {
+    pub const OPTIONS: [(Numbers, &'static str); 3] =
+        [(Numbers::Plate, "Plate Numbers"), (Numbers::OneBased, "Frames from 1"), (Numbers::Timecode, "Timecode")];
+
+    /// The number frame 0 has.
+    fn base(self, tl: &Timeline) -> i64 {
+        match self {
+            Numbers::Plate => tl.start_number,
+            Numbers::OneBased => 1,
+            Numbers::Timecode => 0,
+        }
+    }
+
+    /// Number `n` (counted from [`Self::base`]) as shown.
+    fn text(self, n: i64, tl: &Timeline) -> String {
+        match self {
+            Numbers::Timecode => timecode(n, tl.fps),
+            _ => n.to_string(),
+        }
+    }
+
+    /// A typed number, or `None` for text that isn't one.
+    fn parse(self, text: &str, tl: &Timeline) -> Option<i64> {
+        match self {
+            Numbers::Timecode => parse_timecode(text, tl.fps),
+            _ => text.trim().parse().ok(),
+        }
+    }
+}
+
+/// The whole frames a second counts in timecode: 24 for 23.976.
+fn timecode_rate(fps: f32) -> i64 {
+    if fps.is_finite() { (fps.round() as i64).max(1) } else { 30 }
+}
+
+/// Frame `n` as hh:mm:ss:ff.
+fn timecode(n: i64, fps: f32) -> String {
+    let rate = timecode_rate(fps);
+    let (sign, n) = if n < 0 { ("-", n.saturating_neg()) } else { ("", n) };
+    let (s, f) = (n / rate, n % rate);
+    format!("{sign}{:02}:{:02}:{:02}:{f:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// The frame a timecode names; fewer fields leave the larger ones out (`12:05` is 12 s 5 frames),
+/// and a bare number is a frame.
+fn parse_timecode(text: &str, fps: f32) -> Option<i64> {
+    let rate = timecode_rate(fps);
+    let parts = text.trim().split(':').map(|p| p.trim().parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
+    let (frames, rest) = parts.split_last()?;
+    if rest.len() > 3 {
+        return None;
+    }
+    let seconds = rest.iter().try_fold(0i64, |acc, p| acc.checked_mul(60)?.checked_add(i64::from(*p)))?;
+    seconds.checked_mul(rate)?.checked_add(i64::from(*frames))
+}
+
 /// Play/Pause: the panel's play button, and a command keys can be bound to.
 pub const PLAY_PAUSE: &str = "timeline.playPause";
+/// Go to Frame…: the frame field takes the keyboard.
+pub const GO_TO_FRAME: &str = "timeline.goToFrame";
+/// Onion Skin on and off.
+pub const ONION_SKIN: &str = "timeline.toggleOnionSkin";
 
 /// The commands Edit › Keyboard Shortcuts lists under Timeline. None has a key of its own: any can
 /// be bound there, and Enable Timeline Shortcut Keys gives the panel Photoshop's keys
 /// ([`TIMELINE_KEYS`]).
-pub const SHORTCUT_COMMANDS: [(&str, &str); 11] = [
+pub const SHORTCUT_COMMANDS: [(&str, &str); 14] = [
     (PLAY_PAUSE, "Play/Pause"),
+    (GO_TO_FRAME, "Go to Frame…"),
+    (ONION_SKIN, "Onion Skin"),
+    ("layer.videoLayers.splitAtPlayhead", "Split at Playhead"),
     ("timeline.previousFrame", "Previous Frame"),
     ("timeline.nextFrame", "Next Frame"),
     ("timeline.back10Frames", "Back 10 Frames"),
@@ -85,15 +170,14 @@ pub const SHORTCUT_COMMANDS: [(&str, &str); 11] = [
 ];
 
 /// The keys Enable Timeline Shortcut Keys gives the timeline, as in Photoshop. ⇧ first:
-/// `consume_key` ignores an extra ⇧.
-const TIMELINE_KEYS: [(egui::Modifiers, egui::Key, &str); 7] = [
+/// `consume_key` ignores an extra ⇧. A tap of Space plays and pauses ([`space`]).
+const TIMELINE_KEYS: [(egui::Modifiers, egui::Key, &str); 6] = [
     (egui::Modifiers::SHIFT, egui::Key::ArrowLeft, "timeline.back10Frames"),
     (egui::Modifiers::SHIFT, egui::Key::ArrowRight, "timeline.forward10Frames"),
     (egui::Modifiers::NONE, egui::Key::ArrowLeft, "timeline.previousFrame"),
     (egui::Modifiers::NONE, egui::Key::ArrowRight, "timeline.nextFrame"),
     (egui::Modifiers::NONE, egui::Key::Home, "timeline.firstFrame"),
     (egui::Modifiers::NONE, egui::Key::End, "timeline.lastFrame"),
-    (egui::Modifiers::NONE, egui::Key::Space, PLAY_PAUSE),
 ];
 
 // Layout, in points.
@@ -118,15 +202,32 @@ pub struct SettingsDraft {
     pub start_number: i64,
 }
 
-/// A video layer's row in the panel.
+/// A layer's row in the panel: a video layer's clip, or a still layer's frame range.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub layer: u64,
     pub name: String,
     pub visible: bool,
+    /// A video layer, else a still one.
+    pub video: bool,
+    /// Footage frames.
     pub frames: usize,
+    /// The timeline frames it shows on, `first..end`; a clip may begin before the timeline.
+    pub span: (i64, i64),
+    /// The timeline frames its footage would cover untrimmed.
+    pub footage: (i64, i64),
     /// Timeline frames painted over: those Restore Frame would change.
     pub altered: Vec<usize>,
+    /// Show Altered Video is off: it shows its original footage.
+    pub original: bool,
+    /// The clip's start and trims, as `layer.videoLayers.setClip` takes them.
+    pub start: i64,
+    pub trim_in: i64,
+    pub trim_out: Option<i64>,
+    /// Footage frames per timeline frame.
+    pub speed: f32,
+    /// A still layer limited to some frames.
+    pub ranged: bool,
 }
 
 /// Timeline panel view state.
@@ -170,6 +271,23 @@ pub struct TimelineUi {
     /// Go To › Frame…: the frame field takes the keyboard on the next frame.
     #[serde(default, skip)]
     pub focus_frame: bool,
+    /// How the ruler and the frame field count.
+    #[serde(default)]
+    pub numbers: Numbers,
+    /// The resolution playback shows frames at.
+    #[serde(default)]
+    pub playback_resolution: PlaybackResolution,
+    #[serde(default)]
+    pub onion: OnionSkin,
+    /// A row for every still layer too, not only those limited to some frames.
+    #[serde(default)]
+    pub all_layers: bool,
+    /// Render Video…'s settings while their window is open.
+    #[serde(default, skip)]
+    pub render: Option<render_ui::RenderSettings>,
+    /// A press of Space that may be a tap: when it came, and whether something used it since.
+    #[serde(default, skip)]
+    space: Option<(f64, bool)>,
     /// Each track's painted frames, and the document revision they were found at.
     #[serde(default, skip)]
     altered: Vec<(u64, Vec<usize>)>,
@@ -196,6 +314,12 @@ impl Default for TimelineUi {
             scroll: 0.0,
             settings: None,
             focus_frame: false,
+            numbers: Numbers::default(),
+            playback_resolution: PlaybackResolution::default(),
+            onion: OnionSkin::default(),
+            all_layers: false,
+            render: None,
+            space: None,
             altered: Vec::new(),
             altered_at: None,
         }
@@ -204,22 +328,41 @@ impl Default for TimelineUi {
 
 /// Menu checkmark for Window › Timeline.
 pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    (id == "window.panel.timeline").then_some(app.ui.timeline.open)
+    match id {
+        "window.panel.timeline" => Some(app.ui.timeline.open),
+        ONION_SKIN => Some(app.ui.timeline.onion.on),
+        _ => None,
+    }
 }
 
 /// Ids this module owns (for parity / enablement).
 pub fn handles(id: &str) -> bool {
-    id == "window.panel.timeline" || id == PLAY_PAUSE
+    matches!(id, "window.panel.timeline" | PLAY_PAUSE | GO_TO_FRAME | ONION_SKIN)
 }
 
-/// Toggle the Timeline panel; Play/Pause.
-pub fn menu(app: &mut PhotocraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+/// Toggle the Timeline panel; Play/Pause, Go to Frame…, Onion Skin and Render Video…'s settings.
+pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
         "window.panel.timeline" => {
             app.ui.timeline.open = !app.ui.timeline.open;
             Some(Ok(json!({ "open": app.ui.timeline.open })))
         }
         PLAY_PAUSE => Some(play_pause(app)),
+        GO_TO_FRAME => Some(match app.session.active() {
+            Some(d) if d.doc.timeline.is_some() => {
+                app.ui.timeline.open = true;
+                app.ui.timeline.playing = false;
+                app.ui.timeline.focus_frame = true;
+                Ok(json!({ "open": true }))
+            }
+            _ => Err("the document has no timeline".into()),
+        }),
+        ONION_SKIN => {
+            app.ui.timeline.onion.on = !app.ui.timeline.onion.on;
+            Some(Ok(json!({ "onionSkin": app.ui.timeline.onion })))
+        }
+        // Without params Render Video… asks for its settings first.
+        "file.export.renderVideo" if cfg!(not(target_arch = "wasm32")) && params.as_object().is_none_or(serde_json::Map::is_empty) => Some(render_ui::open(app)),
         _ => None,
     }
 }
@@ -325,8 +468,22 @@ fn playback_frame(ui: &mut TimelineUi, t: &Timeline, now: f64) -> (usize, bool) 
     (next, more)
 }
 
+/// Why the playhead waits while a canvas gesture changes the frame it shows.
+pub const PINNED: &str = "a stroke is being drawn on this frame; finish it first";
+
+/// Keeps the playhead on its frame while a gesture that edits its pixels is under way, so the edit
+/// lands where it started whatever asks for another frame. Run after every canvas event, each
+/// frame and before each control request: a gesture can also end by Esc or a tool switch.
+pub fn pin_playhead(app: &mut PhotocraftApp) {
+    use crate::state::Tool;
+    let edits = |t: Tool| t.is_brushlike() || matches!(t, Tool::Gradient | Tool::Patch | Tool::ContentAwareMove | Tool::Move);
+    let busy = app.live_stroke.is_some() || app.drag.as_ref().is_some_and(|d| edits(d.tool));
+    app.session.playhead_pinned = busy.then_some(PINNED);
+}
+
 /// Playback: the playhead follows the clock at the frame rate ([`playback_frame`]).
 fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    pin_playhead(app);
     if !app.ui.timeline.playing {
         return;
     }
@@ -356,51 +513,113 @@ fn report(app: &mut PhotocraftApp, e: String) {
     app.ui.status_error = true;
 }
 
-/// Whether Enable Timeline Shortcut Keys has the keys now: on, the panel open, a timeline in the
-/// active document, and nobody typing: not in a field, not on the canvas, no Type tool.
+/// Whether Enable Timeline Shortcut Keys has the keys now: on, a timeline in the active document,
+/// and nobody typing: not in a field, not on the canvas, no Type tool.
 pub fn keys_active(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
-    let ui = &app.ui.timeline;
-    ui.open
-        && ui.shortcut_keys
+    app.ui.timeline.shortcut_keys
         && !ctx.text_edit_focused()
         && app.ui.text_edit.is_none()
         && !app.ui.tool.is_type()
         && app.session.active().is_some_and(|d| d.doc.timeline.is_some())
 }
 
-/// Enable Timeline Shortcut Keys: Space plays and pauses, ← / → step a frame (⇧ ten), Home / End
-/// go to the first / last frame, ahead of the Move tool's nudge; Free Transform keeps its arrows.
+/// Enable Timeline Shortcut Keys: a tap of Space plays and pauses, ← / → step a frame (⇧ ten),
+/// Home / End go to the first / last frame, ahead of the Move tool's nudge; Free Transform keeps
+/// its arrows. Page Up and Page Down do nothing rather than scroll the canvas out of view.
 /// Returns true when a key was used.
 pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     if !keys_active(app, ctx) || app.ui.transform.is_some() {
+        app.ui.timeline.space = None;
         return false;
     }
+    if space(app, ctx) {
+        return true;
+    }
     for (mods, key, id) in TIMELINE_KEYS {
+        // ⌘ and ⌥ with these keys are other commands (⌥ duplicates with the Move tool).
+        if ctx.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
+            break;
+        }
         if ctx.input_mut(|i| i.consume_key(mods, key)) {
-            let result = if id == PLAY_PAUSE {
-                play_pause(app)
-            } else {
-                app.ui.timeline.playing = false;
-                app.run(id, json!({}))
-            };
-            if let Err(e) = result {
+            app.ui.timeline.playing = false;
+            if let Err(e) = app.run(id, json!({})) {
                 report(app, e);
             }
             return true;
         }
     }
-    false
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) | i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
 }
 
-/// The active document's video layers, top first, with their painted frames. Those are compared
-/// with the footage again once the document has changed and settled: not while playback or a drag
+/// Longest a press of Space is a tap, in seconds.
+const TAP: f64 = 0.4;
+
+/// A tap of Space plays and pauses; held, Space is the Hand tool, and a drag with it (or any other
+/// press meanwhile) means it wasn't a tap. Returns true when Space did something.
+fn space(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+    use egui::{Event, Key, Modifiers};
+    let now = ctx.input(|i| i.time);
+    let (pressed, released, busy) = ctx.input(|i| {
+        let mut pressed = false;
+        let mut released = false;
+        let mut busy = i.pointer.any_down() || !i.modifiers.is_none();
+        for e in &i.events {
+            match e {
+                Event::Key { key: Key::Space, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none() => pressed = true,
+                Event::Key { key: Key::Space, pressed: false, .. } => released = true,
+                Event::Key { pressed: true, repeat: false, .. } | Event::PointerButton { pressed: true, .. } => busy = true,
+                _ => {}
+            }
+        }
+        (pressed, released, busy)
+    });
+    let mut used = false;
+    if pressed {
+        // Not for a button that has the keyboard focus.
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        app.ui.timeline.space = Some((now, false));
+        used = true;
+    }
+    if let Some((since, other)) = &mut app.ui.timeline.space {
+        *other |= busy;
+        if released {
+            let tap = !*other && now - *since <= TAP;
+            app.ui.timeline.space = None;
+            if tap {
+                if let Err(e) = play_pause(app) {
+                    report(app, e);
+                }
+                return true;
+            }
+        }
+    }
+    used
+}
+
+/// Whether the arrow keys may move the layers the Move tool would: never a video layer, where a
+/// stray press shifted the whole plate by a pixel. With a timeline the arrows step frames.
+pub fn may_nudge(app: &PhotocraftApp) -> bool {
+    fn video(l: &photocraft_doc::Layer) -> bool {
+        l.video.is_some() || l.children().is_some_and(|c| c.iter().any(video))
+    }
+    let Some(st) = app.session.active() else { return true };
+    if st.doc.selection.is_some() || app.ui.transform.is_some() {
+        return true;
+    }
+    !photocraft_engine::layer_multi_cmds::move_targets(&st.doc, &st.selected_layers()).iter().any(|id| st.doc.layer(*id).is_some_and(video))
+}
+
+/// The active document's video layers and the still ones limited to some frames (every still one
+/// with Show All Layers), top first, with their painted frames. Those are compared with the
+/// footage again once the document has changed and settled: not while playback or a drag
 /// (scrubbing, painting) changes it every frame.
 fn tracks(app: &mut PhotocraftApp, ctx: &egui::Context) -> Vec<Track> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let at = (st.doc.id, st.revision);
     let settled = !app.ui.timeline.playing && !ctx.input(|i| i.pointer.any_down());
     let fresh = settled && app.ui.timeline.altered_at != Some(at);
-    let current = st.doc.timeline.as_ref().map_or(0, |t| t.current);
+    let (fps, duration) = st.doc.timeline.as_ref().map_or((30.0, 1), |t| (t.fps, i64::try_from(t.duration).unwrap_or(i64::MAX)));
+    let all = app.ui.timeline.all_layers;
     let known = &app.ui.timeline.altered;
     let tracks: Vec<Track> = st
         .doc
@@ -408,17 +627,56 @@ fn tracks(app: &mut PhotocraftApp, ctx: &egui::Context) -> Vec<Track> {
         .into_iter()
         .rev()
         .filter_map(|(_, _, l)| {
-            let v = l.video.as_ref()?;
+            let Some(v) = l.video.as_ref() else {
+                let r = l.frame_range;
+                if r.is_none() && (!all || l.is_group()) {
+                    return None;
+                }
+                let clip = |f: usize| i64::try_from(f).unwrap_or(i64::MAX).min(duration - 1);
+                let span = r.map_or((0, duration), |r| (clip(r.first), clip(r.last) + 1));
+                return Some(Track {
+                    layer: l.id.0,
+                    name: l.name.clone(),
+                    visible: l.visible,
+                    video: false,
+                    frames: 1,
+                    span,
+                    footage: span,
+                    altered: Vec::new(),
+                    original: false,
+                    start: 0,
+                    trim_in: 0,
+                    trim_out: None,
+                    speed: 1.0,
+                    ranged: r.is_some(),
+                });
+            };
             let altered = if fresh {
-                let live = match &l.content {
-                    LayerContent::Raster(s) => Some(s),
-                    _ => None,
-                };
-                photocraft_engine::altered_frames(v, live, current)
+                photocraft_engine::altered_timeline_frames(&st.doc, l)
             } else {
                 known.iter().find(|(id, _)| *id == l.id.0).map(|(_, a)| a.clone()).unwrap_or_default()
             };
-            Some(Track { layer: l.id.0, name: l.name.clone(), visible: l.visible, frames: v.len(), altered })
+            let span = v.span(fps);
+            let mut whole = v.clone();
+            (whole.trim_in, whole.trim_out) = (0, None);
+            let footage = whole.span(fps);
+            let small = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+            Some(Track {
+                layer: l.id.0,
+                name: l.name.clone(),
+                visible: l.visible,
+                video: true,
+                frames: v.len(),
+                span: (span.start, span.end),
+                footage: (footage.start, footage.end),
+                altered,
+                original: !v.show_altered && v.original_frames.is_some(),
+                start: v.start,
+                trim_in: small(v.trim_in),
+                trim_out: v.trim_out.map(small),
+                speed: v.interpret_fps.filter(|f| *f > 0.0 && fps > 0.0).map_or(1.0, |f| f / fps),
+                ranged: false,
+            })
         })
         .collect();
     if fresh {
@@ -465,7 +723,13 @@ impl View {
 struct Out {
     /// Commands to run, in order (the first error stops the rest).
     run: Vec<(&'static str, Value)>,
+    /// Then menu commands, which may ask something first.
+    invoke: Vec<(&'static str, Value)>,
     pause: bool,
+    numbers: Option<Numbers>,
+    playback_resolution: Option<PlaybackResolution>,
+    onion: Option<OnionSkin>,
+    all_layers: Option<bool>,
     toggle_play: bool,
     /// `Some(None)` fits every frame.
     zoom: Option<Option<f32>>,
@@ -511,6 +775,18 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     if let Some(f) = out.focus_frame {
         ui.focus_frame = f;
     }
+    if let Some(n) = out.numbers {
+        ui.numbers = n;
+    }
+    if let Some(r) = out.playback_resolution {
+        ui.playback_resolution = r;
+    }
+    if let Some(o) = out.onion {
+        ui.onion = o;
+    }
+    if let Some(a) = out.all_layers {
+        ui.all_layers = a;
+    }
     if out.close {
         ui.open = false;
         ui.playing = false;
@@ -520,6 +796,12 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     }
     for (cmd, p) in out.run {
         if let Err(e) = app.run(cmd, p) {
+            report(app, e);
+            break;
+        }
+    }
+    for (cmd, p) in out.invoke {
+        if let Err(e) = crate::menus::invoke(app, ctx, cmd, p) {
             report(app, e);
             break;
         }
@@ -535,17 +817,18 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     {
         app.ui.timeline.settings = Some(SettingsDraft { fps: t.fps, start_number: t.start_number });
     }
-    // The menu command asks for the output folder first; nothing is written if that is cancelled.
-    if out.render {
-        let params = json!({ "format": app.ui.timeline.render_format.ext(), "range": app.ui.timeline.render_range.param() });
-        if let Err(e) = crate::menus::invoke(app, ctx, "file.export.renderVideo", params) {
-            report(app, e);
-        }
+    if out.render
+        && let Err(e) = render_ui::open(app)
+    {
+        report(app, e);
     }
 }
 
-/// The floating panel, Timeline Settings…, and playback. Call every frame.
+/// The floating panel, Timeline Settings…, Render Video…'s settings and playback. Call every frame.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    pin_playhead(app);
+    render_ui::window(app, ctx);
+    onion::stopped(app);
     if !app.ui.timeline.open {
         return;
     }
@@ -740,10 +1023,11 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
             if crate::widgets::primary_button(ui, tl!("Create Video Timeline"), 200.0).clicked() {
-                out.run.push(("timeline.create", json!({ "duration": 30, "fps": 30.0 })));
+                out.run.push(("timeline.create", json!({})));
             }
             ui.add_space(4.0);
-            ui.weak(tl!("30 frames @ 30 fps"));
+            let hint = if v.tracks.iter().any(|(t, ..)| t.video) { tl!("As long and as fast as the video layers") } else { tl!("30 frames @ 30 fps") };
+            ui.weak(hint);
         });
         return;
     };
@@ -758,7 +1042,7 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
             out.scroll = Some((tl.current as f32).min(geo.max_scroll()));
         }
     }
-    let ruler = ruler(ui, &geo, tl, out, &t, full);
+    let ruler = ruler(ui, v, &geo, tl, out, &t, full);
     work_bar(ui, &geo, tl, out, &t, full);
     let rows = if floating {
         v.tracks.len().clamp(1, 4) as f32 * ROW_H
@@ -777,7 +1061,8 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
 fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
     ui.horizontal(|ui| {
         ui.set_min_height(26.0);
-        ui.label(RichText::new(tl!("Timeline")).strong().color(t.text));
+        // Not selectable: a drag on the title moves the floating panel.
+        ui.add(egui::Label::new(RichText::new(tl!("Timeline")).strong().color(t.text)).selectable(false));
         ui.add_space(6.0);
         let tl = v.timeline.as_ref();
         ui.add_enabled_ui(tl.is_some(), |ui| {
@@ -801,24 +1086,52 @@ fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
             if crate::icons::button(ui, "rotate-cw", 22.0, looping, tl!("Loop Playback")).clicked() {
                 out.run.push(("timeline.toggleLoop", json!({})));
             }
+            let mut onion = v.state.onion;
+            if crate::icons::button(ui, "layers", 22.0, onion.on, tl!("Onion Skin")).clicked() {
+                onion.on = !onion.on;
+                out.onion = Some(onion);
+            }
+            let here = tl.map_or(0, |t| i64::try_from(t.current).unwrap_or(0));
+            let split = v.tracks.iter().find(|(t, _, active)| *active && t.video && here > t.span.0 && here < t.span.1);
+            let split_button = ui.add_enabled_ui(split.is_some(), |ui| crate::icons::button(ui, "scissors", 22.0, false, tl!("Split at Playhead"))).inner;
+            if split_button.clicked()
+                && let Some((track, ..)) = split
+            {
+                out.pause = true;
+                out.run.push(("layer.videoLayers.splitAtPlayhead", json!({ "layer": track.layer })));
+            }
         });
+        if v.have_doc && crate::icons::button(ui, "plus", 22.0, false, tl!("Add Footage…")).clicked() {
+            out.pause = true;
+            out.invoke.push(("layer.videoLayers.newVideoLayerFromFile", json!({})));
+        }
         if let Some(tl) = tl {
             ui.separator();
-            // The current frame's number: type one and press Enter to go there.
-            let last = tl.number(tl.duration.saturating_sub(1));
-            let mut number = tl.number(tl.current);
+            // The current frame's number: type one and press Enter to go there, or drag.
+            let numbers = v.state.numbers;
+            let base = numbers.base(tl);
+            let shown = |f: usize| base.saturating_add(i64::try_from(f).unwrap_or(i64::MAX));
+            let last = shown(tl.duration.saturating_sub(1));
+            let mut number = shown(tl.current);
             let field = ui
-                .add(egui::DragValue::new(&mut number).range(tl.start_number..=last).speed(0.25).update_while_editing(false))
+                .add(
+                    egui::DragValue::new(&mut number)
+                        .range(base..=last)
+                        .speed(0.25)
+                        .update_while_editing(false)
+                        .custom_formatter(|n, _| numbers.text(n as i64, tl))
+                        .custom_parser(|s| numbers.parse(s, tl).map(|n| n as f64)),
+                )
                 .on_hover_text(tl!("Current frame: type a frame number and press Enter"));
             if v.state.focus_frame {
                 field.request_focus();
                 out.focus_frame = Some(false);
             }
-            if field.changed() && number != tl.number(tl.current) {
+            if field.changed() && number != shown(tl.current) {
                 out.pause = true;
-                out.run.push(("timeline.setFrame", json!({ "number": number })));
+                out.run.push(("timeline.setFrame", json!({ "frame": number.saturating_sub(base).max(0) })));
             }
-            ui.label(RichText::new(format!("/ {last}")).color(t.text_dim).monospace());
+            ui.label(RichText::new(format!("/ {}", numbers.text(last, tl))).color(t.text_dim).monospace());
             ui.separator();
             ui.label(RichText::new(format!("{:.2}s", tl.time())).color(t.text_dim).monospace());
         }
@@ -833,7 +1146,10 @@ fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
                 panel_menu(ui, v, out);
             });
             if let Some(tl) = tl {
-                ui.label(RichText::new(format!("{} fps", fps_text(tl.fps))).color(t.text_dim));
+                let fps = egui::Button::new(RichText::new(format!("{} fps", fps_text(tl.fps))).color(t.text_dim)).frame(false);
+                if ui.add(fps).on_hover_text(tl!("Set Timeline Frame Rate…")).clicked() {
+                    out.open_settings = true;
+                }
             }
         });
     });
@@ -843,8 +1159,13 @@ fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
 fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
     let tl = v.timeline.as_ref();
     let has = tl.is_some();
-    if ui.add_enabled(has, egui::Button::new(tl!("Timeline Settings…"))).clicked() {
+    if ui.add_enabled(has, egui::Button::new(tl!("Set Timeline Frame Rate…"))).clicked() {
         out.open_settings = true;
+        ui.close();
+    }
+    if ui.button(tl!("Add Footage…")).clicked() {
+        out.pause = true;
+        out.invoke.push(("layer.videoLayers.newVideoLayerFromFile", json!({})));
         ui.close();
     }
     let mut looping = tl.is_some_and(|t| t.loop_playback);
@@ -859,6 +1180,49 @@ fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
     }
     ui.separator();
     ui.add_enabled_ui(has, |ui| {
+        ui.menu_button(tl!("Numbers"), |ui| {
+            for (n, label) in Numbers::OPTIONS {
+                if ui.radio(v.state.numbers == n, tl!(label)).clicked() {
+                    out.numbers = Some(n);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(tl!("Playback Resolution"), |ui| {
+            for (r, label) in PlaybackResolution::OPTIONS {
+                if ui.radio(v.state.playback_resolution == r, label).clicked() {
+                    out.playback_resolution = Some(r);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(tl!("Onion Skin"), |ui| {
+            let mut o = v.state.onion;
+            ui.checkbox(&mut o.on, tl!("Show Onion Skin"));
+            ui.horizontal(|ui| {
+                ui.label(tl!("Frames Before"));
+                ui.add(egui::DragValue::new(&mut o.before).range(0..=onion::MAX_FRAMES));
+            });
+            ui.horizontal(|ui| {
+                ui.label(tl!("Frames After"));
+                ui.add(egui::DragValue::new(&mut o.after).range(0..=onion::MAX_FRAMES));
+            });
+            let mut percent = o.opacity * 100.0;
+            ui.horizontal(|ui| {
+                ui.label(tl!("Opacity"));
+                if ui.add(egui::DragValue::new(&mut percent).range(1.0..=100.0).max_decimals(0).suffix("%")).changed() {
+                    o.opacity = percent / 100.0;
+                }
+            });
+            if o != v.state.onion {
+                out.onion = Some(o);
+            }
+        });
+        let mut all = v.state.all_layers;
+        if ui.checkbox(&mut all, tl!("Show All Layers")).clicked() {
+            out.all_layers = Some(all);
+            ui.close();
+        }
         ui.menu_button(tl!("Go To"), |ui| {
             if ui.button(tl!("First Frame")).clicked() {
                 out.step("timeline.firstFrame");
@@ -899,7 +1263,8 @@ fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
         ui.close();
     }
     if ui.add_enabled(has, egui::Button::new(tl!("Delete Timeline"))).clicked() {
-        out.step("timeline.delete");
+        out.pause = true;
+        out.invoke.push(("timeline.delete", json!({})));
         ui.close();
     }
     ui.separator();
@@ -909,37 +1274,41 @@ fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
     }
 }
 
-/// The frame ruler: numbers spaced for the zoom, ticks between. Click or drag to move the playhead.
-fn ruler(ui: &mut egui::Ui, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Tokens, full: f32) -> Rect {
+/// The frame ruler: numbers spaced for the zoom, ticks between. Click or drag to move the playhead;
+/// right-click for the panel menu.
+fn ruler(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Tokens, full: f32) -> Rect {
     let (row, _) = ui.allocate_exact_size(vec2(full, RULER_H), Sense::hover());
     let area = geo.area(row.y_range());
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, t.field);
     let last = tl.duration.saturating_sub(1);
-    let digits = tl.number(0).to_string().len().max(tl.number(last).to_string().len());
+    let numbers = v.state.numbers;
+    let base = numbers.base(tl);
+    let number = |f: usize| base.saturating_add(i64::try_from(f).unwrap_or(i64::MAX));
+    let digits = numbers.text(number(0), tl).len().max(numbers.text(number(last), tl).len());
     let step = label_step(geo.ppf, digits as f32 * 7.0 + 12.0);
     let minor = minor_step(step, geo.ppf);
     let first_shown = geo.scroll.floor().max(0.0) as usize;
     let last_shown = ((geo.scroll + geo.width / geo.ppf).ceil().max(0.0) as usize).min(last);
-    let (n0, n1) = (tl.number(first_shown), tl.number(last_shown));
+    let (n0, n1) = (number(first_shown), number(last_shown));
     let mut n = n0.div_euclid(minor) * minor;
     if n < n0 {
         n += minor;
     }
     while n <= n1 {
-        let x = geo.x((n - tl.start_number) as f32 + 0.5);
+        let x = geo.x((n - base) as f32 + 0.5);
         let major = n.rem_euclid(step) == 0;
         let h = if major { 7.0 } else { 4.0 };
         painter.line_segment([pos2(x, area.bottom() - h), pos2(x, area.bottom())], Stroke::new(1.0, if major { t.text_dim } else { t.text_faint }));
         if major {
-            painter.text(pos2(x, area.top() + 2.0), Align2::CENTER_TOP, n, FontId::monospace(10.0), t.text_dim);
+            painter.text(pos2(x, area.top() + 2.0), Align2::CENTER_TOP, numbers.text(n, tl), FontId::monospace(10.0), t.text_dim);
         }
         n += minor;
     }
     painter.line_segment([area.left_bottom(), area.right_bottom()], Stroke::new(1.0, t.separator));
     let r = ui.interact(area, ui.scope_id().with("timeline-ruler"), Sense::click_and_drag()).on_hover_text(tl!("Click or drag to move the playhead"));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, tl!("Timeline ruler")));
-    if r.clicked() || r.dragged() || r.drag_started() {
+    if r.clicked() || r.dragged_by(PointerButton::Primary) || r.drag_started_by(PointerButton::Primary) {
         out.pause = true;
         if let Some(p) = r.interact_pointer_pos() {
             let f = geo.frame_at(p.x);
@@ -948,6 +1317,11 @@ fn ruler(ui: &mut egui::Ui, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Tokens,
             }
         }
     }
+    r.context_menu(|ui| {
+        crate::widgets::style_spectrum_popup_menu(ui);
+        ui.set_min_width(230.0);
+        panel_menu(ui, v, out);
+    });
     area
 }
 
@@ -964,7 +1338,7 @@ fn work_bar(ui: &mut egui::Ui, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Toke
         painter.rect_filled(Rect::from_center_size(pos2(x, area.center().y), vec2(5.0, WORK_H)), 1.0, t.accent);
     }
     // The work area's numbers in the header column.
-    let label = format!("{} {}–{}", tl!("Work"), tl.number(work.start), tl.number(work.end - 1));
+    let label = format!("{} {}–{}", tl!("Work"), tl.number(work.start), tl.number(work.end.saturating_sub(1)));
     ui.painter_at(Rect::from_min_max(row.min, pos2(geo.left - 4.0, row.max.y))).text(
         pos2(row.left() + 4.0, row.center().y),
         Align2::LEFT_CENTER,
@@ -979,13 +1353,13 @@ fn work_bar(ui: &mut egui::Ui, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Toke
         out.run.push(("timeline.resetWorkArea", json!({})));
         return;
     }
-    if r.drag_started()
+    if r.drag_started_by(PointerButton::Primary)
         && let Some(p) = ui.input(|i| i.pointer.press_origin())
     {
         let end = (p.x - x1).abs() < (p.x - x0).abs();
         ui.data_mut(|d| d.insert_temp(id, end));
     }
-    if r.dragged()
+    if r.dragged_by(PointerButton::Primary)
         && let Some(p) = r.interact_pointer_pos()
     {
         let end = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -1061,55 +1435,7 @@ fn track_row(ui: &mut egui::Ui, track: &Track, thumb: Option<egui::TextureId>, a
     if name.clicked() {
         out.run.push(("layer.select", json!({ "layer": track.layer })));
     }
-    // The clip: the layer's frames, with a tick on each painted one.
-    let lane = geo.area(row.y_range());
-    let clip_painter = ui.painter_at(lane);
-    let clip = Rect::from_x_y_ranges(geo.x(0.0)..=geo.x(track.frames as f32), row.y_range().shrink(6.0));
-    clip_painter.rect_filled(clip, 3.0, if track.visible { CLIP } else { CLIP.gamma_multiply(0.45) });
-    if active {
-        clip_painter.rect_stroke(clip, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
-    }
-    for &f in &track.altered {
-        let x = geo.x(f as f32 + 0.5);
-        if (lane.left() - 2.0..=lane.right() + 2.0).contains(&x) {
-            clip_painter.line_segment([pos2(x, clip.top() + 2.0), pos2(x, clip.center().y + 2.0)], Stroke::new(2.0, t.warning));
-        }
-    }
-    // Click selects the layer; right-click a frame for Go to Frame and Restore Frame.
-    let lane_r = ui.interact(lane, id.with("clip"), Sense::click());
-    lane_r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {}", tl!("Clip"), track.name)));
-    if lane_r.clicked() {
-        out.run.push(("layer.select", json!({ "layer": track.layer })));
-    }
-    let menu_frame = id.with("menu-frame");
-    if lane_r.secondary_clicked()
-        && let Some(p) = lane_r.interact_pointer_pos()
-    {
-        // The painted frame nearest the pointer within a few points, else the frame under it.
-        let reach = geo.ppf.max(8.0) / 2.0;
-        let distance = |f: usize| (geo.x(f as f32 + 0.5) - p.x).abs();
-        let near = track.altered.iter().copied().filter(|&f| distance(f) <= reach).min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
-        let frame = near.unwrap_or_else(|| geo.frame_at(p.x));
-        ui.data_mut(|d| d.insert_temp(menu_frame, frame));
-    }
-    lane_r.context_menu(|ui| {
-        let f = ui.data(|d| d.get_temp::<usize>(menu_frame)).unwrap_or(tl.current).min(tl.duration.saturating_sub(1));
-        let n = tl.number(f);
-        if ui.button(format!("{} {n}", tl!("Go to Frame"))).clicked() {
-            out.pause = true;
-            out.run.push(("timeline.setFrame", json!({ "frame": f })));
-            ui.close();
-        }
-        let painted = track.altered.contains(&f);
-        let restore = ui.add_enabled(painted, egui::Button::new(format!("{} {n}", tl!("Restore Frame")))).on_disabled_hover_text(tl!("Nothing is painted on this frame"));
-        if restore.clicked() {
-            out.pause = true;
-            out.run.push(("layer.select", json!({ "layer": track.layer })));
-            out.run.push(("timeline.setFrame", json!({ "frame": f })));
-            out.run.push(("layer.videoLayers.restoreFrame", json!({})));
-            ui.close();
-        }
-    });
+    clips::lane(ui, track, active, row, geo, tl, out, t);
 }
 
 /// Shading outside the work area, and the playhead through the ruler and the tracks.

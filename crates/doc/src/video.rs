@@ -30,17 +30,124 @@ pub struct VideoData {
     pub fps: f32,
     /// Show the altered (painted) frames rather than the original footage.
     pub show_altered: bool,
+    /// The timeline frame footage frame 0 lines up with (a clip moved along the timeline, a plate
+    /// numbered 1011 on a timeline that starts at 1001). Negative: it starts before the timeline.
+    pub start: i64,
+    /// The first footage frame shown (the clip's trimmed start).
+    pub trim_in: usize,
+    /// The footage frame the clip ends before; `None` shows it to its end.
+    pub trim_out: Option<usize>,
+    /// The rate Interpret Footage said the footage plays at: the clip is retimed from it to the
+    /// timeline's rate. `None` (footage nobody interpreted) shows one footage frame per timeline
+    /// frame whatever `fps` says, so a plate stays frame-accurate when the timeline's rate changes.
+    pub interpret_fps: Option<f32>,
 }
+
+/// Furthest a clip's `start` goes either way: far beyond any timeline, small enough that
+/// `start + frame` never overflows.
+pub const MAX_CLIP_START: i64 = 1_000_000_000;
 
 impl VideoData {
     pub fn new(frames: Vec<Surface>, fps: f32) -> Self {
-        VideoData { frames, original_frames: None, source: VideoSource::Blank, fps, show_altered: true }
+        VideoData {
+            frames,
+            original_frames: None,
+            source: VideoSource::Blank,
+            fps,
+            show_altered: true,
+            start: 0,
+            trim_in: 0,
+            trim_out: None,
+            interpret_fps: None,
+        }
     }
     pub fn len(&self) -> usize {
         self.frames.len()
     }
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+
+    /// The footage frames the clip shows (its trims), kept inside the footage.
+    pub fn shown(&self) -> std::ops::Range<usize> {
+        let end = self.trim_out.unwrap_or(self.frames.len()).min(self.frames.len());
+        self.trim_in.min(end)..end
+    }
+
+    /// Footage frames per timeline frame: 1 unless Interpret Footage gave the footage a rate.
+    fn speed(&self, timeline_fps: f32) -> f64 {
+        match self.interpret_fps {
+            Some(f) if f.is_finite() && f > 0.0 && timeline_fps.is_finite() && timeline_fps > 0.0 => f64::from(f) / f64::from(timeline_fps),
+            _ => 1.0,
+        }
+    }
+
+    fn clip_start(&self) -> i64 {
+        self.start.clamp(-MAX_CLIP_START, MAX_CLIP_START)
+    }
+
+    /// The timeline frame footage frame `source` is first shown at.
+    fn frame_showing(&self, source: usize, timeline_fps: f32) -> i64 {
+        let speed = self.speed(timeline_fps);
+        let at = if speed == 1.0 { i64::try_from(source).unwrap_or(MAX_CLIP_START) } else { ((source as f64 / speed) - 1e-6).ceil() as i64 };
+        self.clip_start().saturating_add(at.clamp(0, MAX_CLIP_START))
+    }
+
+    /// The timeline frames the clip covers, `first..end`; it may start before the timeline.
+    pub fn span(&self, timeline_fps: f32) -> std::ops::Range<i64> {
+        let shown = self.shown();
+        let first = self.frame_showing(shown.start, timeline_fps);
+        first..self.frame_showing(shown.end, timeline_fps).max(first)
+    }
+
+    /// The footage frame shown at timeline frame `at`; `None` outside the clip.
+    pub fn source_at(&self, at: usize, timeline_fps: f32) -> Option<usize> {
+        let at = i64::try_from(at).ok()?.checked_sub(self.clip_start())?;
+        let at = u64::try_from(at).ok()?;
+        let speed = self.speed(timeline_fps);
+        let source = if speed == 1.0 { usize::try_from(at).ok()? } else { (at as f64 * speed + 1e-6).floor() as usize };
+        self.shown().contains(&source).then_some(source)
+    }
+
+    /// The timeline frames of `0..duration` that show footage frame `source`.
+    pub fn frames_showing(&self, source: usize, timeline_fps: f32, duration: usize) -> std::ops::Range<usize> {
+        if !self.shown().contains(&source) {
+            return 0..0;
+        }
+        let cap = |v: i64| usize::try_from(v.max(0)).unwrap_or(usize::MAX).min(duration);
+        let (first, end) = (cap(self.frame_showing(source, timeline_fps)), cap(self.frame_showing(source.saturating_add(1), timeline_fps)));
+        first..end.max(first)
+    }
+
+    /// Makes painted frames share the tiles they have in common with their original footage again.
+    /// Moving or resampling every frame writes new tiles for both; without this a moved plate
+    /// would take twice the memory.
+    pub fn share_unpainted_tiles(&mut self) {
+        let Some(originals) = &self.original_frames else { return };
+        for (frame, original) in self.frames.iter_mut().zip(originals) {
+            if frame.format() != original.format() || frame.default_pixel() != original.default_pixel() {
+                continue;
+            }
+            let shared: Vec<_> = frame
+                .tiles()
+                .filter_map(|(c, tile)| original.tile(*c).filter(|o| !std::sync::Arc::ptr_eq(o, tile) && ***o == **tile).map(|o| (*c, o.clone())))
+                .collect();
+            frame.put_tiles(shared);
+        }
+    }
+}
+
+/// The timeline frames a still layer shows on (`layer.setProps {inFrame, outFrame}`), both
+/// included: a paint fix limited to a few frames of a plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRange {
+    pub first: usize,
+    pub last: usize,
+}
+
+impl FrameRange {
+    pub fn contains(&self, frame: usize) -> bool {
+        (self.first..=self.last).contains(&frame)
     }
 }
 
@@ -53,6 +160,10 @@ impl PartialEq for VideoData {
             && self.source == o.source
             && self.fps == o.fps
             && self.show_altered == o.show_altered
+            && self.start == o.start
+            && self.trim_in == o.trim_in
+            && self.trim_out == o.trim_out
+            && self.interpret_fps == o.interpret_fps
     }
 }
 
@@ -152,6 +263,53 @@ fn valid_fps(fps: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clip(n: usize) -> VideoData {
+        VideoData::new((0..n).map(|_| Surface::new(photocraft_color::PixelFormat::RGBA8)).collect(), 24.0)
+    }
+
+    #[test]
+    fn a_clip_shows_nothing_outside_its_range() {
+        let mut v = clip(10);
+        assert_eq!((v.source_at(0, 24.0), v.source_at(9, 24.0), v.source_at(10, 24.0)), (Some(0), Some(9), None));
+        v.start = 5;
+        assert_eq!((v.source_at(4, 24.0), v.source_at(5, 24.0), v.source_at(14, 24.0), v.source_at(15, 24.0)), (None, Some(0), Some(9), None));
+        assert_eq!(v.span(24.0), 5..15);
+        v.trim_in = 2;
+        v.trim_out = Some(8);
+        assert_eq!((v.source_at(6, 24.0), v.source_at(7, 24.0), v.source_at(12, 24.0), v.source_at(13, 24.0)), (None, Some(2), Some(7), None));
+        assert_eq!(v.span(24.0), 7..13);
+        v.start = -4;
+        assert_eq!((v.source_at(0, 24.0), v.span(24.0)), (Some(4), -2..4));
+        assert_eq!(v.frames_showing(1, 24.0, 30), 0..0, "trimmed away");
+        assert_eq!(v.frames_showing(5, 24.0, 30), 1..2);
+        // Whatever was stored, nothing overflows.
+        for (start, trim_in, trim_out) in [(i64::MAX, usize::MAX, Some(0)), (i64::MIN, 3, Some(usize::MAX)), (0, 99, None)] {
+            (v.start, v.trim_in, v.trim_out) = (start, trim_in, trim_out);
+            let _ = (v.source_at(usize::MAX, 24.0), v.span(f32::NAN), v.frames_showing(usize::MAX, 0.0, usize::MAX), v.source_at(0, f32::INFINITY));
+        }
+    }
+
+    /// Only Interpret Footage retimes: `fps` alone keeps one footage frame per timeline frame.
+    #[test]
+    fn interpreted_footage_is_retimed_to_the_timeline() {
+        let mut v = clip(12);
+        v.fps = 12.0;
+        assert_eq!(v.source_at(7, 24.0), Some(7));
+        v.interpret_fps = Some(12.0);
+        assert_eq!(
+            (v.source_at(0, 24.0), v.source_at(1, 24.0), v.source_at(2, 24.0), v.source_at(23, 24.0), v.source_at(24, 24.0)),
+            (Some(0), Some(0), Some(1), Some(11), None)
+        );
+        assert_eq!((v.span(24.0), v.frames_showing(3, 24.0, 99)), (0..24, 6..8));
+        v.interpret_fps = Some(48.0);
+        assert_eq!((v.source_at(1, 24.0), v.source_at(5, 24.0), v.source_at(6, 24.0), v.span(24.0)), (Some(2), Some(10), None, 0..6));
+        v.interpret_fps = Some(24.0);
+        assert_eq!((v.source_at(11, 24.0), v.span(24.0)), (Some(11), 0..12));
+        // 23.976 footage on a 24 fps timeline never shows a frame that isn't there.
+        v.interpret_fps = Some(23.976);
+        assert!((0..40).all(|t| v.source_at(t, 24.0).is_none_or(|f| f < 12)));
+    }
 
     #[test]
     fn new_and_clamp() {

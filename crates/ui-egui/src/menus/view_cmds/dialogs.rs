@@ -57,6 +57,54 @@ fn open_exr_parts_dialog(app: &mut PhotocraftApp) -> Option<Result<Value, String
     }))
 }
 
+/// Runs a footage command and shows the timeline it made.
+fn load_footage(app: &mut PhotocraftApp, command: &str, params: Value) -> Result<Value, String> {
+    let r = app.run(command, params);
+    if r.is_ok() && app.session.active().is_some_and(|d| d.doc.timeline.is_some()) {
+        app.ui.timeline.open = true;
+    }
+    app.sync_views();
+    r
+}
+
+/// The picked footage file is one of a numbered sequence: whether to load all of it, and how fast
+/// it plays.
+fn sequence_dialog(app: &mut PhotocraftApp, command: &str, path: &str) -> Value {
+    let files = photocraft_engine::sequence_files(std::path::Path::new(path));
+    let number = |f: Option<&std::path::PathBuf>| f.and_then(|f| photocraft_engine::frame_number(&f.to_string_lossy()));
+    let frames = files.len().to_string();
+    let about = match (number(files.first()), number(files.last())) {
+        (Some(a), Some(b)) => crate::i18n::fmt(tl!("Image Sequence ({count} frames, {first}–{last})"), &[("count", &frames), ("first", &a.to_string()), ("last", &b.to_string())]),
+        _ => crate::i18n::fmt(tl!("Image Sequence ({count} frames)"), &[("count", &frames)]),
+    };
+    let fps = app.session.active().and_then(|d| d.doc.timeline.as_ref()).map_or(24.0, |t| t.fps);
+    let mut fields = Map::new();
+    fields.insert("path".into(), json!(path));
+    let mut labels = Map::new();
+    labels.insert("path".into(), json!(path.rsplit(['/', '\\']).next().unwrap_or(path)));
+    labels.insert("fps".into(), json!(tl!("Frame Rate")));
+    let label = match command {
+        "file.openImageSequence" => "Open Image Sequence…",
+        "layer.videoLayers.replaceFootage" => {
+            fields.insert("sequence".into(), json!(true));
+            fields.insert("keepAltered".into(), json!(true));
+            labels.insert("keepAltered".into(), json!(tl!("Keep Painted Frames")));
+            "Replace Footage…"
+        }
+        _ => {
+            fields.insert("sequence".into(), json!(true));
+            "New Video Layer from File…"
+        }
+    };
+    if command != "layer.videoLayers.replaceFootage" {
+        fields.insert("fps".into(), json!(fps));
+    }
+    labels.insert("sequence".into(), json!(about));
+    fields.insert("__labels".into(), Value::Object(labels));
+    app.ui.timeline.open = true;
+    json!({"dialog": form(app, command, label, Value::Object(fields), json!({}))})
+}
+
 pub(super) fn form(app: &mut PhotocraftApp, command: &str, label: &str, fields: Value, choices: Value) -> u64 {
     let mut f = Map::new();
     f.insert("__command".into(), json!(command));
@@ -415,14 +463,16 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
             let cmd = id.to_string();
             Some(app.pick_file_bytes(move |app, path, _bytes| {
                 app.with_document(doc, |app| {
-                    let r = app.run(&cmd, json!({"path": path}));
-                    if r.is_ok() && app.session.active().is_some_and(|d| d.doc.timeline.is_some()) {
-                        app.ui.timeline.open = true;
+                    // A numbered file brings its sequence, unless the user says otherwise.
+                    if photocraft_engine::sequence_files(std::path::Path::new(&path)).len() > 1 {
+                        return Ok(sequence_dialog(app, &cmd, &path));
                     }
-                    app.sync_views();
-                    r
+                    load_footage(app, &cmd, json!({"path": path}))
                 })
             }))
+        }
+        "file.openImageSequence" => {
+            Some(app.pick_file_bytes(move |app, path, _bytes| Ok(sequence_dialog(app, "file.openImageSequence", &path))))
         }
         "layer.videoLayers.interpretFootage" => {
             let st = app.session.active()?;

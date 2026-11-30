@@ -31,6 +31,9 @@ pub struct DocState {
     /// whose whole span `last_damage` covers. Written only by `Session::dispatch`; any later
     /// revision makes it stale, so [`DocState::damage_from`] falls back to one revision.
     pub(crate) damage_span: Option<(u64, u64)>,
+    /// `(from, to)`: every revision after `from` up to `to` only moved the timeline's playhead
+    /// (view state); any other revision makes it stale. See [`DocState::only_playhead_moved_since`].
+    pub(crate) playhead_span: Option<(u64, u64)>,
     /// Coalescing key of the latest history step (see [`Session::execute`]'s `coalesce` param).
     pub coalesce: Option<String>,
     /// Channels panel: targeted channel and eye toggles (view state, not history).
@@ -114,6 +117,7 @@ impl DocState {
             view_revision: 0,
             last_damage: None,
             damage_span: None,
+            playhead_span: None,
             coalesce: None,
             channel_view,
             isolated_layers: Vec::new(),
@@ -166,6 +170,20 @@ impl DocState {
         if keep_clean {
             self.saved_revision = self.revision;
         }
+    }
+    /// Move to the next revision for a playhead move: view state, so a clean document stays clean.
+    pub(crate) fn bump_playhead(&mut self) {
+        let from = match self.playhead_span {
+            Some((from, to)) if to == self.revision => from,
+            _ => self.revision,
+        };
+        self.bump_revision(!self.is_dirty());
+        self.playhead_span = Some((from, self.revision));
+    }
+    /// Whether the document is as it was at `revision` but for the playhead: a save that started
+    /// then wrote what the document holds now.
+    pub fn only_playhead_moved_since(&self, revision: u64) -> bool {
+        self.revision == revision || self.playhead_span.is_some_and(|(from, to)| to == self.revision && (from..=to).contains(&revision))
     }
     /// The targeted layers, as history stores them with each state.
     pub(crate) fn layer_target(&self) -> LayerTarget {

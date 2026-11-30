@@ -13,6 +13,31 @@ pub(super) fn clone_mapping(s: &mut Session, p: &Value, stroke: &Stroke, cmd: &s
     crate::presets::clone_source::mapping(s, p, (f.x, f.y), cmd)
 }
 
+/// What a clone stroke samples when its source is on another frame (Clone Source › Frame Offset,
+/// Lock Frame): the document and the layer's pixels as they are there.
+pub(super) struct OtherFrame(Option<(Document, Surface)>);
+
+impl OtherFrame {
+    /// The clone source's frame of `pre`; nothing for the current frame, or when a mask or channel
+    /// is painted (they don't change along the timeline).
+    pub(super) fn of(pre: &Document, id: Option<LayerId>, p: &Value, frame: Option<usize>) -> Self {
+        let Some(frame) = frame.filter(|_| super::targets_pixels(p)) else { return Self(None) };
+        let mut doc = pre.clone();
+        crate::video_cmds::store(&mut doc);
+        if let Some(t) = &mut doc.timeline {
+            t.current = frame;
+        }
+        crate::video_cmds::sync(&mut doc);
+        let surf = id.and_then(|id| doc.layer(id)).and_then(|l| l.surface()).cloned();
+        Self(surf.map(|s| (doc, s)))
+    }
+
+    /// The document and surface to sample instead of the stroke's own.
+    pub(super) fn or<'a>(&'a self, pre: &'a Document, surf: &'a Surface) -> (&'a Document, &'a Surface) {
+        self.0.as_ref().map_or((pre, surf), |(d, s)| (d, s))
+    }
+}
+
 /// Source pixels for destination `rect`: a translated read, or a bilinear resample when the
 /// clone source is scaled, rotated or flipped.
 #[allow(clippy::too_many_arguments)]
@@ -59,6 +84,18 @@ pub fn clone_preview_periodic(
     sample_layer: &str,
     wrap: bool,
 ) -> Result<photocraft_compose::Buffer> {
+    clone_preview_on(s, rect, map, sample_layer, wrap, crate::presets::clone_source::source_frame(s))
+}
+
+/// [`clone_preview_periodic`] sampling timeline frame `frame`; `None` is the current one.
+pub fn clone_preview_on(
+    s: &Session,
+    rect: Rect,
+    map: &crate::presets::clone_source::Mapping,
+    sample_layer: &str,
+    wrap: bool,
+    frame: Option<usize>,
+) -> Result<photocraft_compose::Buffer> {
     if ![map.source.0, map.source.1, map.anchor.0, map.anchor.1].into_iter().chain(map.m).all(|v| v.is_finite() && v.abs() < 1_000_000.0) {
         return Err(bad("clone.preview", "invalid preview mapping"));
     }
@@ -78,7 +115,9 @@ pub fn clone_preview_periodic(
     let id = d.active_layer.ok_or_else(|| bad("clone.preview", "no active layer"))?;
     let surf = d.doc.layer(id).and_then(|l| l.surface()).ok_or_else(|| bad("clone.preview", "no pixel surface"))?;
     let which = sample_layers(&json!({"sampleLayer": sample_layer}), "clone.preview")?;
-    let region = clone_sample(&d.doc, Some(id), surf, which, rect, map, wrap, "clone.preview")?;
+    let other = OtherFrame::of(&d.doc, Some(id), &Value::Null, frame);
+    let (from, from_surf) = other.or(&d.doc, surf);
+    let region = clone_sample(from, Some(id), from_surf, which, rect, map, wrap, "clone.preview")?;
     let px = region.data.chunks_exact(surf.format().channels()).map(|p| to_rgba(&surf.format(), p)).collect();
     Ok(photocraft_compose::Buffer { rect, px })
 }
@@ -130,17 +169,25 @@ pub(super) fn clone_stamp(s: &mut Session, p: &Value) -> Result<Value> {
     let from_live = live.is_some();
     let map = clone_mapping(s, p, &stroke, CMD)?;
     let off = map.offset();
+    let frame = crate::presets::clone_source::source_frame(s);
     let dmg = run_stroke(s, "Clone Stamp", id, p, |pre, surf, sel, lock| {
         if let Some(l) = live {
             *surf = l.surface;
             return Ok(l.bounds);
         }
+        let other = OtherFrame::of(pre, id, p, frame);
         if flag(p, "wrap", false) {
-            return periodic::stroke(pre, surf, &stroke, sel, lock, mode, CMD, |before, r| clone_sample(pre, id, before, which, r, &map, true, CMD));
+            return periodic::stroke(pre, surf, &stroke, sel, lock, mode, CMD, |before, r| {
+                let (from, from_surf) = other.or(pre, before);
+                clone_sample(from, id, from_surf, which, r, &map, true, CMD)
+            });
         }
         let (bounds, cov) = coverage(CMD, &stroke)?;
         // Samples come from the pre-stroke state, so pixels painted earlier in the stroke are never re-cloned.
-        let paint = clone_sample(pre, id, surf, which, bounds, &map, flag(p, "wrap", false), CMD)?;
+        let paint = {
+            let (from, from_surf) = other.or(pre, surf);
+            clone_sample(from, id, from_surf, which, bounds, &map, flag(p, "wrap", false), CMD)?
+        };
         Ok(apply_coverage(surf, bounds, &cov, stroke.brush.opacity, sel, lock, &paint, mode))
     })?;
     let mut r = clone_result(dmg, off, aligned, p, &stroke);
@@ -154,7 +201,7 @@ pub(super) fn clone_stamp(s: &mut Session, p: &Value) -> Result<Value> {
 enum LivePaint {
     /// The clone source (Clone Stamp; the Healing Brush shows its texture while drawing and
     /// blends it on release).
-    Clone { which: SampleLayers, map: crate::presets::clone_source::Mapping, cmd: &'static str },
+    Clone { which: SampleLayers, map: crate::presets::clone_source::Mapping, cmd: &'static str, frame: Option<usize> },
     /// The History Brush's history state.
     History(Surface),
     /// The Pattern Stamp's pattern, tiled from its aligned placement (Impressionist strokes are
@@ -172,6 +219,8 @@ pub struct LiveRetouch {
     renderer: photocraft_paint::StrokeRenderer,
     pre: std::sync::Arc<Document>,
     pre_surf: Surface,
+    /// What the clone source samples when it is on another frame.
+    other: OtherFrame,
     colors: Option<crate::color_channels::ColorChannels>,
     id: Option<LayerId>,
     params: Value,
@@ -212,6 +261,7 @@ impl LiveRetouch {
                 LivePaint::Clone {
                     which: sample_layers(p, cmd)?,
                     map: crate::presets::clone_source::resolve(s, p, (f.x, f.y), cmd)?.0,
+                    frame: crate::presets::clone_source::source_frame(s),
                     cmd: if cmd == "paint.healingBrush" { "paint.healingBrush" } else { "paint.cloneStamp" },
                 }
             }
@@ -239,12 +289,17 @@ impl LiveRetouch {
             LivePaint::History(src) if src.format() != pre_surf.format() => LivePaint::History(src.convert(pre_surf.format())),
             other => other,
         };
+        let other = match &paint {
+            LivePaint::Clone { frame, .. } => OtherFrame::of(&pre, id, p, *frame),
+            _ => OtherFrame(None),
+        };
         let mut live = Self {
             doc: std::sync::Arc::new(doc),
             cmd: cmd.into(),
             renderer,
             pre,
             pre_surf,
+            other,
             colors: crate::color_channels::target(s, p)?,
             id,
             params: p.clone(),
@@ -287,9 +342,9 @@ impl LiveRetouch {
     pub(crate) fn into_commit(mut self, s: &Session) -> Result<crate::brush_cmds::LiveCommit> {
         let (stroke, id) = parse_brush(s, &self.params, &self.cmd)?;
         let source_unchanged = match &self.paint {
-            LivePaint::Clone { map, .. } if self.cmd == "paint.cloneStamp" => {
+            LivePaint::Clone { map, frame, .. } if self.cmd == "paint.cloneStamp" => {
                 let f = stroke.points.first().ok_or_else(|| bad(&self.cmd, "`points` is empty"))?;
-                crate::presets::clone_source::resolve(s, &self.params, (f.x, f.y), &self.cmd)?.0 == *map
+                crate::presets::clone_source::resolve(s, &self.params, (f.x, f.y), &self.cmd)?.0 == *map && crate::presets::clone_source::source_frame(s) == *frame
             }
             LivePaint::History(_) if self.cmd == "paint.historyBrush" => true,
             _ => return Err(bad(&self.cmd, "only Clone Stamp and History Brush strokes commit their live pixels")),
@@ -353,11 +408,12 @@ impl LiveRetouch {
         let mut tail = self.renderer.tail_preview();
         self.tail = tail.as_mut().map_or(Rect::EMPTY, |t| t.take_dirty_rect());
         dirty = dirty.union(&self.tail);
-        let LivePaint::Clone { which, map, cmd } = &self.paint else {
+        let LivePaint::Clone { which, map, cmd, .. } = &self.paint else {
             return Err(bad(&self.cmd, "periodic painting requires a clone source"));
         };
-        let (pre, id, pre_surf, live_cmd) = (&self.pre, self.id, &self.pre_surf, self.cmd.as_str());
-        let paint = |r| clone_sample(pre, id, pre_surf, *which, r, map, true, cmd);
+        let (id, live_cmd) = (self.id, self.cmd.as_str());
+        let (from, from_surf) = self.other.or(&self.pre, &self.pre_surf);
+        let paint = |r| clone_sample(from, id, from_surf, *which, r, map, true, cmd);
         let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.id, &self.params)?;
         periodic::Composite {
             target: surf,
@@ -378,8 +434,9 @@ impl LiveRetouch {
             return Ok(r);
         }
         let paint = match &self.paint {
-            LivePaint::Clone { which, map, cmd } => {
-                clone_sample(&self.pre, self.id, &self.pre_surf, *which, r, map, *cmd == "paint.cloneStamp" && flag(&self.params, "wrap", false), cmd)?
+            LivePaint::Clone { which, map, cmd, .. } => {
+                let (from, from_surf) = self.other.or(&self.pre, &self.pre_surf);
+                clone_sample(from, self.id, from_surf, *which, r, map, *cmd == "paint.cloneStamp" && flag(&self.params, "wrap", false), cmd)?
             }
             LivePaint::History(src) => Region::read(src, r),
             LivePaint::Pattern { tile, place, .. } => pattern_stamp::paint_region(tile, place, &self.pre_surf.format(), r),
