@@ -441,8 +441,10 @@ pub struct PhotocraftApp {
     /// or the click, continues or ends it rather than starting another.
     press_stroke: bool,
     /// The press under way was refused with an alert (`canvas::tool_input`'s `press_refused`): egui
-    /// reports it again as a drag or a click, which must not open the alert again. Until its release.
+    /// reports it again as a drag or a click, which must not open the alert again. Until the next
+    /// press, whose frame is `press_frame`.
     press_refused: bool,
+    press_frame: u64,
     /// Position and pen pressure at the last stroke's endpoint: ⇧-click interpolates from them (#178, #2827).
     last_stroke_end: Option<(DocId, [f64; 3])>,
     /// Control+Alt-drag brush resize in progress (`brush_resize`, #231).

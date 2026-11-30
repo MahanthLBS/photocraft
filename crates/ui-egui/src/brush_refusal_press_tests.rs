@@ -60,12 +60,14 @@ fn close(h: &mut App) {
     assert!(h.state().ui.dialogs.is_empty());
 }
 
-const GESTURES: [&str; 4] = ["click", "jittery click", "drag", "long press"];
+const GESTURES: [&str; 5] = ["click", "slow click", "jittery click", "drag", "long press"];
 
 fn gesture(h: &mut App, kind: &str) {
     move_to(h, 10.0, 10.0);
     button(h, 10.0, 10.0, true);
     match kind {
+        // A third of a second, as people click: egui reports its drag's end and its click together.
+        "slow click" => h.run_steps(20),
         "jittery click" => move_to(h, 10.4, 10.2),
         "drag" => (1..=10).for_each(|i| move_to(h, 10.0 + i as f32 * 2.0, 10.0 + i as f32)),
         // Held past egui's longest click: a drag that never moves.
@@ -121,6 +123,27 @@ fn every_tool_and_reason_opens_one_alert() {
                 assert_eq!(alerts(h.state()).len(), 1, "{tool:?}, {reason}, {kind}: {:?}", alerts(h.state()));
             }
         }
+    }
+}
+
+/// The original footage of a video layer is refused with one alert too.
+#[test]
+fn a_press_on_original_footage_opens_one_alert() {
+    for kind in GESTURES {
+        let mut a = app(Tool::Brush);
+        a.run("timeline.create", json!({"duration": 3, "fps": 24.0})).unwrap();
+        let id = a.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap()["layer"].as_u64().unwrap();
+        a.session
+            .edit("footage", |doc, _| {
+                let v = doc.layer_mut(photocraft_doc::LayerId(id)).unwrap().video.as_mut().unwrap();
+                v.original_frames = Some(v.frames.clone());
+                Ok(())
+            })
+            .unwrap();
+        a.run("layer.videoLayers.showAlteredVideo", json!({})).unwrap();
+        let mut h = harness(a);
+        gesture(&mut h, kind);
+        assert_eq!(alerts(h.state()).len(), 1, "{kind}: {:?}", alerts(h.state()));
     }
 }
 

@@ -80,6 +80,7 @@ impl PhotocraftApp {
             defer_live_stroke: false,
             press_stroke: false,
             press_refused: false,
+            press_frame: 0,
             last_stroke_end: None,
             brush_resize: None,
             quick_pick: false,

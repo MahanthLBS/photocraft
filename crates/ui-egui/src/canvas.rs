@@ -1015,6 +1015,7 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
     let idx = input.idx;
     let under_dialog = input.under_dialog;
     let mods = ui.input(|i| i.modifiers);
+    tool_input::new_press(app, ctx);
     // An ⌥-click the window manager took never arrives; say so (alt_grab.rs).
     crate::alt_grab::watch(app, ctx, egui::Id::unique(("pc-alt-grab", idx)), rect, tool, !under_dialog);
     // Tools follow the left button; the right one opens the Brush Preset picker or erases
@@ -1070,10 +1071,6 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
     handle_canvas_tool_navigation(app, ui, view, input, &mut buttons);
     handle_canvas_tool_stroke(app, ui, input, mods, capture_press, tool_press, &mut buttons);
     handle_canvas_tool_clicks(app, ui, view, input, mods, tool_press, &buttons);
-    // A refused press is over once no button is down: its release can be off the canvas.
-    if !ui.input(|i| i.pointer.any_down()) {
-        app.press_refused = false;
-    }
     crate::tools::type_path_placement::cancel_missing_release(app, ctx);
     // Clear the menu-dismissal flag on the gesture's pointer release, even when the release
     // occurs outside the canvas and produces no `buttons.clicked` event. It sits below (not

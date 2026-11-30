@@ -479,6 +479,21 @@ fn clear_off_on_background(app: &mut PhotocraftApp, tool: Tool) {
 /// Tool state machine. Shared by mouse input and automation.
 pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
     tool_event_with_view(app, ev, mods, None);
+    // One event for the whole press (`ui.pointer`): it ends with its release. A mouse press ends
+    // with the next one ([`new_press`]): egui can report its drag's end and its click together.
+    if matches!(ev, ToolEvent::Up { .. }) {
+        app.press_refused = false;
+    }
+}
+
+/// A button went down this frame: a refusal of the press before it is over. The same press in a
+/// second pass of the frame, or reported later as a drag or a click, is not another one.
+pub(super) fn new_press(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    if app.press_frame != frame && ctx.input(|i| i.pointer.any_pressed()) {
+        app.press_frame = frame;
+        app.press_refused = false;
+    }
 }
 
 /// Dispatches a tool event through preflight, pre-tool overlays, and tool handlers within an explicit view context.
@@ -492,9 +507,6 @@ pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods:
 }
 
 fn dispatch_tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
-    if matches!(ev, ToolEvent::Up { .. }) {
-        app.press_refused = false;
-    }
     if consumes_cancelled_vector_event(app, ev) {
         return;
     }
@@ -822,7 +834,9 @@ fn press_refused(app: &mut PhotocraftApp, tool: Tool) -> bool {
     // A video layer showing its original footage, or not showing a frame at all: nothing would
     // keep the paint, so every tool says so rather than drawing a stroke that disappears.
     if let Some(why) = hidden.filter(|why| *why != photocraft_engine::hidden_target::HIDDEN) {
-        crate::brush_refusal::prompt(app, tl!(why));
+        if !std::mem::replace(&mut app.press_refused, true) {
+            crate::brush_refusal::prompt(app, tl!(why));
+        }
         return true;
     }
     if let Some(message) = crate::brush_refusal::alert(app, tool, hidden.is_some()) {
