@@ -1,4 +1,4 @@
-use super::shortcuts::normalize_shortcut;
+use super::shortcuts::{normalize_shortcut, shortcut_error};
 use super::{
     AppearanceMode, Ask, CanvasBorder, CanvasColor, CheckerColors, CheckerSize, ColorPicker, DarkTheme, ExportLocation, ExportMetadata, FontPreview,
     GpuBackend, Interpolation, LightTheme, LineStyle, LinuxDisplayServer, LogDestination, LogDetail, OtherCursor, PaintingCursor, PlaybackPerformance,
@@ -272,7 +272,7 @@ pub(super) fn check_value(path: &str, v: &Value) -> std::result::Result<(), Stri
     if let Some(sc) = path.strip_prefix("shortcuts.") {
         let s = v.as_str().ok_or_else(|| format!("shortcut for `{sc}` must be a string"))?;
         if !s.is_empty() && normalize_shortcut(s).is_none() {
-            return Err(format!("`{s}` is not a valid shortcut (e.g. Cmd+Shift+N, F7)"));
+            return Err(shortcut_error(s));
         }
     }
     Ok(())

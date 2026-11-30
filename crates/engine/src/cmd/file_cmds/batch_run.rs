@@ -313,9 +313,10 @@ fn process_one(
         let d = scratch.active().ok_or(EngineError::NoDocument)?;
         let warnings = if let Some(format) = options.format {
             let ext = if format == "same" { same_format(path) } else { format.trim_start_matches('.').to_ascii_lowercase() };
-            if let Some(ctx) = options.ctx { save_batch_doc(&d.doc, out, &ext, save, ctx)? } else { save_doc_as(&d.doc, out, &ext, save)? }
+            let doc = d.document_to_save();
+            if let Some(ctx) = options.ctx { save_batch_doc(&doc, out, &ext, save, ctx)? } else { save_doc_as(&doc, out, &ext, save)? }
         } else {
-            save_doc(&d.doc, out, save)?
+            save_doc(&d.document_to_save(), out, save)?
         };
         record_export_warnings(&mut scratch, out, warnings);
         Ok(())

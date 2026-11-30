@@ -13,7 +13,7 @@ use photocraft_raster::{Surface, Tile, decode_pixel, encode_pixel};
 
 use crate::manifest::{
     ChannelM, CompAppearanceM, CompStateM, ContentM, DocM, EffectsM, FillCacheM, Hash, LayerCompM, LayerM, MaskM, MetadataM, NamedPathM, PatternM,
-    SmartSourceM, SurfaceM, TileRef, VectorPreviewM,
+    SavedLayersM, SmartSourceM, SurfaceM, TileRef, VectorPreviewM,
 };
 use crate::{FormatError, Result};
 
@@ -280,6 +280,11 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> DocM {
         variables: d.variables.clone(),
         timeline: d.timeline.clone(),
         file_encoding: d.file_encoding,
+        saved_layers: {
+            // Destructured so a new `SavedLayers` field fails to compile here until it is saved.
+            let photocraft_doc::SavedLayers { active, selected } = &d.metadata.saved_layers;
+            SavedLayersM { active: active.map(|l| l.0), selected: selected.iter().map(|l| l.0).collect() }
+        },
         layer_comps: d.layer_comps.iter().map(|c| comp_m(c, sink)).collect(),
         last_applied_comp: d.last_applied_comp,
         last_document_state: d.last_document_state.as_ref().map(|c| comp_m(c, sink)),
@@ -646,6 +651,7 @@ impl Loader<'_> {
             text: m.metadata.text.clone(),
             psd_resources: Vec::new(),
             psd_global_blocks: Vec::new(),
+            saved_layers: Default::default(),
         };
         for (id, n, h) in &m.metadata.psd_resources {
             md.psd_resources.push((*id, n.clone(), self.fetch.blob(h)?));
@@ -692,6 +698,11 @@ impl Loader<'_> {
                 vd.layer = self.id_map.get(&vd.layer.0).copied().unwrap_or(LayerId(u64::MAX - vd.layer.0.min(u64::MAX / 2)));
             }
         }
+        // The layers it was saved with follow theirs; one that isn't in the file is dropped.
+        md.saved_layers = photocraft_doc::SavedLayers {
+            active: m.saved_layers.active.and_then(|id| self.id_map.get(&id).copied()),
+            selected: m.saved_layers.selected.iter().filter_map(|id| self.id_map.get(id).copied()).collect(),
+        };
         let id = if self.preserve_ids { DocId(m.id) } else { DocId::fresh() };
         Ok(Document {
             id,

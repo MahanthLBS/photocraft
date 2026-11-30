@@ -496,7 +496,7 @@ fn doc_new_video_layer_reads_frames_through_the_read_root() {
     assert_eq!((timeline["timeline"]["duration"].as_u64(), timeline["timeline"]["fps"].as_f64()), (Some(3), Some(24.0)), "{timeline}");
     let listed = h.handle("engine.execute", json!({"command": "layer.list"})).unwrap();
     let layer = listed["layers"].as_array().unwrap().iter().find(|l| l["id"] == r["layer"]).cloned().unwrap();
-    assert_eq!((layer["name"].as_str(), layer["video"]["frames"].as_u64()), (Some("plateMain"), Some(3)), "{listed}");
+    assert_eq!((layer["name"].as_str(), layer["video"]["frames"].as_u64()), (Some("plateMain 1"), Some(3)), "{listed}");
 
     let absolute = outside.join("f.png").to_string_lossy().into_owned();
     assert!(h.handle("doc.newVideoLayer", json!({"paths": [absolute]})).is_err(), "outside the read root");

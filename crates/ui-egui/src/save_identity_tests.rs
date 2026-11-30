@@ -365,3 +365,69 @@ fn unconfirmed_download_names_the_document_but_keeps_it_unsaved() {
     app.save_as(Some("download.psd".into())).unwrap();
     assert!(!app.has_unsaved_work());
 }
+
+/// A file reopens on the layer that was active at the save, however it was saved: Save As, Save,
+/// an automation save and a crash-recovery autosave. Choosing a layer leaves the document clean.
+#[test]
+fn a_saved_file_reopens_on_the_active_layer() {
+    let name = |app: &PhotocraftApp| {
+        let st = app.session.active().unwrap();
+        st.doc.layer(st.active_layer.unwrap()).unwrap().name.clone()
+    };
+    let select = |app: &mut PhotocraftApp, name: &str| {
+        let doc = &app.session.active().unwrap().doc;
+        let id = doc.walk().into_iter().find(|(_, _, l)| l.name == name).map(|(_, _, l)| l.id.0).unwrap();
+        app.run("layer.select", json!({"layer": id})).unwrap();
+    };
+    for ext in ["psd", "pcraft"] {
+        let files: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let (written, automated, autosaved) = (files.clone(), files.clone(), files.clone());
+        let mut app = app();
+        app.services.export = Some(Box::new(|doc, path, settings: &ExportSettings| {
+            photocraft_io::export(doc, path, &settings.io_options()).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string())
+        }));
+        app.services.write = Some(Box::new(move |_, data| {
+            written.borrow_mut().push(data.to_vec());
+            Ok(())
+        }));
+        app.services.automation_write = Some(Box::new(move |_, data| {
+            automated.borrow_mut().push(data.to_vec());
+            Ok(())
+        }));
+        app.services.autosave = Some(Box::new(move |doc, _, _| {
+            let bytes = photocraft_io::export(doc, "recovered.pcraft", &Default::default()).map_err(|e| e.to_string())?.bytes;
+            autosaved.borrow_mut().push(bytes);
+            Ok(())
+        }));
+        let reopened = |file: &str| {
+            let mut again = self::app();
+            again.open_bytes(file, files.borrow().last().unwrap()).unwrap();
+            assert!(!again.session.active().unwrap().is_dirty());
+            name(&again)
+        };
+        app.run("layer.new.group", json!({"name": "published"})).unwrap();
+        let ctx = egui::Context::default();
+        let path = format!("shot.{ext}");
+        for layer in ["Background", "published", "Layer 1"] {
+            select(&mut app, layer);
+            menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": path})).unwrap();
+            assert_eq!(reopened(&path), layer, "{ext}: Save As");
+            assert!(!app.session.active().unwrap().is_dirty());
+        }
+        select(&mut app, "Background");
+        assert!(!app.session.active().unwrap().is_dirty(), "{ext}: choosing a layer is no edit");
+        menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+        assert_eq!(reopened(&path), "Background", "{ext}: Save");
+        select(&mut app, "Layer 1");
+        app.save_automation(Some(path.clone())).unwrap();
+        assert_eq!(reopened(&path), "Layer 1", "{ext}: app.save");
+        app.run("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        select(&mut app, "Background");
+        app.session.edit_prefs(|p| p.file_handling.autosave = true);
+        let before = files.borrow().len();
+        crate::prefs_ui::autosave_now(&mut app);
+        crate::prefs_ui::tick(&mut app, &ctx);
+        assert_eq!(files.borrow().len(), before + 1, "{ext}: autosaved");
+        assert_eq!(reopened("recovered.pcraft"), "Background", "{ext}: recovery");
+    }
+}

@@ -1380,6 +1380,13 @@ fn save_as_openraster_of_what_it_cannot_hold_is_a_copy() {
     assert_eq!(written.borrow().len(), 1);
 }
 
+/// Render Video…'s settings, confirmed as they opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn render_settings(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let settings = app.ui.timeline.render.take().expect("the settings are open");
+    crate::timeline_ui::render_ui::render(app, ctx, &settings);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn render_video_menu_asks_for_directory_and_writes_frames_only_after_confirmation() {
@@ -1393,7 +1400,8 @@ fn render_video_menu_asks_for_directory_and_writes_frames_only_after_confirmatio
     let path = dir.to_string_lossy().into_owned();
 
     let result = menus::invoke(&mut app, &ctx, "file.export.renderVideo", json!({})).unwrap();
-    assert_eq!(result["fileDialog"], "folder");
+    assert_eq!(result["renderSettings"], true, "its settings come first");
+    render_settings(&mut app, &ctx);
     app.poll_file_dialog(&ctx, None);
     assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Folder { .. }, _)]));
     assert!(!dir.exists(), "a menu click must not create an output directory");
@@ -1403,6 +1411,7 @@ fn render_video_menu_asks_for_directory_and_writes_frames_only_after_confirmatio
     assert!(!dir.exists(), "cancelling the picker must not render video");
 
     menus::invoke(&mut app, &ctx, "file.export.renderVideo", json!({})).unwrap();
+    render_settings(&mut app, &ctx);
     app.poll_file_dialog(&ctx, None);
     answer(&open, Some(FileDialogAnswer::FolderTo(path.clone())));
     app.poll_file_dialog(&ctx, None);
@@ -1426,7 +1435,10 @@ fn render_video_menu_writes_the_timeline_panels_format_unless_one_is_named() {
     let render_to = |app: &mut PhotocraftApp, params: Value, name: &str| -> Vec<String> {
         let dir = std::env::temp_dir().join(format!("pc-render-format-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        menus::invoke(app, &ctx, "file.export.renderVideo", params).unwrap();
+        menus::invoke(app, &ctx, "file.export.renderVideo", params.clone()).unwrap();
+        if params == json!({}) {
+            render_settings(app, &ctx);
+        }
         app.poll_file_dialog(&ctx, None);
         answer(&open, Some(FileDialogAnswer::FolderTo(dir.to_string_lossy().into_owned())));
         app.poll_file_dialog(&ctx, None);

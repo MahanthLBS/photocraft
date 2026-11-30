@@ -144,6 +144,9 @@ pub struct ExportSettings {
     pub document_path: Option<std::path::PathBuf>,
     /// Native save cache owned by the open document; exports without one remain one-shot.
     pub pcraft_cache: Option<photocraft_io::PcraftExportCache>,
+    /// The layers selected in the document being saved, which its file reopens on
+    /// ([`photocraft_io::ExportOptions::saved_layers`]).
+    pub saved_layers: Option<photocraft_doc::SavedLayers>,
     /// Read and embed the files linked smart objects name ([`photocraft_io::ExportOptions::read_linked_files`]).
     /// Off for automation saves, which are granted only their target.
     pub read_linked_files: bool,
@@ -171,6 +174,7 @@ impl Default for ExportSettings {
             embed_metadata: true,
             document_path: None,
             pcraft_cache: None,
+            saved_layers: None,
             read_linked_files: true,
         }
     }
@@ -204,6 +208,7 @@ impl ExportSettings {
         opts.pcraft_full_composite = self.pcraft_full_composite;
         opts.document_path = self.document_path.clone();
         opts.pcraft_cache = self.pcraft_cache.clone();
+        opts.saved_layers = self.saved_layers.clone();
         opts.read_linked_files = self.read_linked_files;
         opts
     }

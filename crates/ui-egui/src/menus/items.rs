@@ -116,6 +116,13 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
     {
         item.label = "Merge Group".into();
     }
+    // Layer › Hide Layers reads Show Layers when every selected layer is hidden, as in Photoshop:
+    // the command shows them then, with the same key.
+    if selected_layers_hidden(app)
+        && let Some(item) = items.iter_mut().find(|i| i.id == "layer.hideLayers")
+    {
+        item.label = "Show Layers".into();
+    }
     // The File quick-export command uses the format selected in Export Preferences.
     // On the web it intentionally downloads PNG until the quick-export service supports
     // the other formats; the Layer quick-export command also always produces PNG.
@@ -217,6 +224,11 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
     }
     // Edit › Keyboard Shortcuts overrides, Edit › Menus hidden items and colours.
     let prefs = app.session.prefs();
+    for (id, key) in prefs.shortcut_options.changes() {
+        for it in items.iter_mut().filter(|i| i.id == id) {
+            it.shortcut = key.map(str::to_string);
+        }
+    }
     if !prefs.shortcuts.is_empty() {
         for it in &mut items {
             if prefs.shortcuts.contains_key(&it.id) {
@@ -244,6 +256,30 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
         item.enabled = is_enabled(app, &item.id);
     }
     items
+}
+
+/// Are the selected layers all hidden? Layer › Hide Layers shows them then.
+fn selected_layers_hidden(app: &PhotocraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        let selected = st.selected_layers();
+        !selected.is_empty() && selected.iter().all(|id| st.doc.layer(*id).is_some_and(|l| !l.visible))
+    })
+}
+
+/// The panels' menu commands (Timeline, History…), which Edit › Search finds besides the menus'.
+pub(crate) fn panel_command_items(app: &PhotocraftApp) -> Vec<MenuItem> {
+    photocraft_engine::panel_commands::panel_commands()
+        .filter(|(id, ..)| is_live(id))
+        .map(|(id, label, panel)| MenuItem {
+            id: id.to_string(),
+            label: label.to_string(),
+            path: panel.iter().map(|p| p.to_string()).collect(),
+            shortcut: crate::shortcuts::effective_shortcut(app, id, None),
+            enabled: is_enabled(app, id),
+            checked: checked(app, id),
+            color: None,
+        })
+        .collect()
 }
 
 /// Background tint of an Edit › Menus colour name.

@@ -89,10 +89,16 @@ impl DocState {
         self.history.pixel_bytes(&self.doc).saturating_add(self.history.extra_bytes(&self.doc, &snaps))
     }
 
-    pub fn new(doc: Document, path: Option<String>) -> Self {
-        let active_layer = doc.top_layer();
+    pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        // A file reopens on the layers it was saved with; from here on they are kept below, not in
+        // the document ([`photocraft_doc::Metadata::saved_layers`]).
+        let saved = std::mem::take(&mut doc.metadata.saved_layers).in_document(&doc);
+        let (active_layer, selected) = match saved {
+            Some((active, selected)) => (Some(active), selected),
+            None => (doc.top_layer(), doc.top_layer().into_iter().collect()),
+        };
         let mut history = History::default();
-        let target = LayerTarget { active: active_layer, selected: active_layer.into_iter().collect() };
+        let target = LayerTarget { active: active_layer, selected: selected.clone() };
         history.set_current_layers(target.clone());
         // Spot channels open visible, printing over the composite; alpha channels open hidden.
         let channel_view = channel_cmds::ChannelView {
@@ -107,7 +113,7 @@ impl DocState {
             doc,
             history,
             active_layer,
-            selected_layers: active_layer.into_iter().collect(),
+            selected_layers: selected,
             layer_anchor: active_layer,
             path,
             source_read_only: false,
@@ -184,6 +190,16 @@ impl DocState {
     /// then wrote what the document holds now.
     pub fn only_playhead_moved_since(&self, revision: u64) -> bool {
         self.revision == revision || self.playhead_span.is_some_and(|(from, to)| to == self.revision && (from..=to).contains(&revision))
+    }
+    /// The layers a save writes for the file to reopen on ([`photocraft_doc::Metadata::saved_layers`]).
+    pub fn saved_layers(&self) -> photocraft_doc::SavedLayers {
+        photocraft_doc::SavedLayers { active: self.active_layer, selected: self.selected_layers() }
+    }
+    /// The document as a save writes it: with [`Self::saved_layers`].
+    pub fn document_to_save(&self) -> Arc<Document> {
+        let mut doc = (*self.doc).clone();
+        doc.metadata.saved_layers = self.saved_layers();
+        Arc::new(doc)
     }
     /// The targeted layers, as history stores them with each state.
     pub(crate) fn layer_target(&self) -> LayerTarget {

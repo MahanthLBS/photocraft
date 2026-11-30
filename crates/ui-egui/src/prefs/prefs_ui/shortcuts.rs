@@ -1,18 +1,38 @@
 use super::dialogs::toolbar_tab;
 use super::{BTreeMap, Map, PhotocraftApp, RichText, Tokens, Value, default_shortcut, json, prefs, vec2};
+use photocraft_engine::panel_commands;
+use photocraft_engine::prefs::ShortcutOptions;
+
+/// A listed command: its id, label, menu path and default shortcut.
+pub type ShortcutItem = (String, String, Vec<String>, Option<String>);
+
+/// The menu items whose label follows the document: the list names the command itself, so it can
+/// be found whatever is selected (Hide Layers reads Show Layers over hidden layers).
+const STATE_LABELS: [&str; 2] = ["layer.hideLayers", "layer.mergeLayers"];
 
 /// Every shortcut-bearing command (engine registry plus shell commands): (id, label, menu path,
 /// default shortcut), menu items first in Photoshop order.
-pub fn shortcut_items(app: &PhotocraftApp) -> Vec<(String, String, Vec<String>, Option<String>)> {
-    let mut out: Vec<(String, String, Vec<String>, Option<String>)> = Vec::new();
+pub fn shortcut_items(app: &PhotocraftApp) -> Vec<ShortcutItem> {
+    shortcut_items_with(app, app.session.prefs().shortcut_options)
+}
+
+/// [`shortcut_items`] with the default keys `options` gives (the dialog's, before OK).
+pub(super) fn shortcut_items_with(app: &PhotocraftApp, options: ShortcutOptions) -> Vec<ShortcutItem> {
+    let mut out: Vec<ShortcutItem> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let timeline = |id: &str| crate::timeline_ui::SHORTCUT_COMMANDS.iter().any(|c| c.0 == id);
+    let in_panel = |id: &str| timeline(id) || panel_commands::panel_menu(id).is_some();
     for it in crate::menus::menu_items(app) {
-        if it.label == "---" || timeline(&it.id) || !seen.insert(it.id.clone()) {
+        if it.label == "---" || in_panel(&it.id) || !seen.insert(it.id.clone()) {
             continue;
         }
-        let default = default_shortcut(&it.id).or(it.shortcut.clone().filter(|_| !app.session.prefs().shortcuts.contains_key(&it.id)));
-        out.push((it.id, it.label, it.path, default));
+        let label = match crate::menu_catalog::CATALOG.iter().find(|c| STATE_LABELS.contains(&c.3) && c.3 == it.id) {
+            Some(c) => c.1.to_string(),
+            None => it.label,
+        };
+        // A live item's own key was listed under the saved options: take it from the tables.
+        let default = default_shortcut(&it.id).or(it.shortcut.filter(|_| !app.session.prefs().shortcuts.contains_key(&it.id)));
+        out.push((it.id, label, it.path, default));
     }
     // Commands without a menu item: the colour and fill keys (D, X, ⌥⌫…) sit under Tools, as
     // Photoshop lists its colour keys in the Tools shortcut set, after the rest; then the held
@@ -21,7 +41,7 @@ pub fn shortcut_items(app: &PhotocraftApp) -> Vec<(String, String, Vec<String>, 
     let mut tools = Vec::new();
     let mut layer = Vec::new();
     for c in photocraft_engine::command_specs() {
-        if timeline(c.id) {
+        if in_panel(c.id) {
             continue;
         }
         if seen.insert(c.id.to_string()) && c.shortcut.is_some() {
@@ -39,12 +59,15 @@ pub fn shortcut_items(app: &PhotocraftApp) -> Vec<(String, String, Vec<String>, 
     }
     let at = out.iter().rposition(|i| i.2.first().map(String::as_str) == Some("Layer")).map_or(out.len(), |i| i + 1);
     out.splice(at..at, layer);
-    // Window › Timeline's commands, as Photoshop lists its Timeline panel's: no keys of their own
-    // (Enable Timeline Shortcut Keys gives the panel Space, the arrows, Home and End), any can be
-    // bound here.
-    for (id, label) in crate::timeline_ui::SHORTCUT_COMMANDS {
+    // The panels' menu commands, as Photoshop lists them in Shortcuts For: Panel Menus (History ›
+    // Step Backward, the Timeline's frame commands…). They have no keys of their own (Enable
+    // Timeline Shortcut Keys gives the Timeline Space, the arrows, Home and End); any can be bound
+    // here.
+    let panels = panel_commands::panel_commands().map(|(id, label, panel)| (id, label, panel.first().copied().unwrap_or("Timeline")));
+    let more = crate::timeline_ui::SHORTCUT_COMMANDS.iter().map(|(id, label)| (*id, *label, "Timeline"));
+    for (id, label, panel) in panels.chain(more) {
         if seen.insert(id.to_string()) {
-            out.push((id.to_string(), label.to_string(), vec!["Timeline".to_string()], default_shortcut(id)));
+            out.push((id.to_string(), label.to_string(), vec![panel.to_string()], default_shortcut(id)));
         }
     }
     out.extend(tools);
@@ -58,7 +81,66 @@ pub fn shortcut_items(app: &PhotocraftApp) -> Vec<(String, String, Vec<String>, 
             out.push((id.to_string(), label.to_string(), vec!["Tools".into(), "Temporary".into()], Some(def.to_string())));
         }
     }
+    for item in &mut out {
+        item.3 = options.default_for(&item.0, item.3.as_deref()).map(str::to_string);
+    }
     out
+}
+
+/// Photoshop's Shortcuts For: which of the listed commands to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    All,
+    Menus,
+    Panels,
+    Tools,
+}
+
+impl For {
+    const NAMES: [(For, &'static str); 4] = [(For::All, "all"), (For::Menus, "menus"), (For::Panels, "panels"), (For::Tools, "tools")];
+
+    fn of(f: &Map<String, Value>) -> For {
+        let name = f.get("shortcutsFor").and_then(Value::as_str).unwrap_or("all");
+        For::NAMES.iter().find(|(_, n)| *n == name).map_or(For::All, |(v, _)| *v)
+    }
+
+    fn name(self) -> &'static str {
+        For::NAMES.iter().find(|(v, _)| *v == self).map_or("all", |(_, n)| n)
+    }
+
+    /// The group an item is in.
+    fn group(id: &str, path: &[String]) -> For {
+        if is_panel_command(id) {
+            For::Panels
+        } else if path.first().map(String::as_str) == Some("Tools") {
+            For::Tools
+        } else {
+            For::Menus
+        }
+    }
+}
+
+/// A command of a panel's menu ([`panel_commands`]): in no menu of the menu bar.
+fn is_panel_command(id: &str) -> bool {
+    panel_commands::panel_menu(id).is_some() || crate::timeline_ui::SHORTCUT_COMMANDS.iter().any(|c| c.0 == id)
+}
+
+/// The legacy options as the Keyboard Shortcuts dialog stands.
+pub(crate) fn dialog_options(f: &Map<String, Value>) -> ShortcutOptions {
+    let on = |k: &str| f.get(k).and_then(Value::as_bool).unwrap_or(false);
+    ShortcutOptions { legacy_undo: on("legacyUndo"), legacy_channels: on("legacyChannels") }
+}
+
+/// Is the Keyboard Shortcuts dialog waiting for a key to assign? The keys that stay live under a
+/// dialog (⌘0, ⌘1, ⌘=, ⌘-) are then keys to assign, not zoom.
+pub(crate) fn capturing(app: &PhotocraftApp) -> bool {
+    let waits = |f: &Map<String, Value>| {
+        f.get("__prefsui").and_then(Value::as_str) == Some("shortcuts")
+            && f.get("tab").and_then(Value::as_u64).unwrap_or(0) == 0
+            && f.get("capture").and_then(Value::as_bool).unwrap_or(false)
+            && f.get("selected").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+    };
+    app.ui.dialogs.last().is_some_and(|d| waits(&d.fields))
 }
 
 /// A fingerprint of the bindings a shortcut conflict describes.
@@ -76,35 +158,28 @@ pub fn reserved_shortcut(sc: &str) -> bool {
     prefs::reserved_shortcut(sc)
 }
 
-/// Text of a key press for the shortcut editor (`Cmd+Shift+K`), `None` for bare modifiers.
+/// Text of a key press for the shortcut editor (`Cmd+Shift+K`), `None` for bare modifiers. The key
+/// is spelled as shortcuts are stored ([`prefs::normalize_shortcut`]): a punctuation key is its
+/// symbol, so Ctrl+, is the key Hide Layers has.
 pub fn shortcut_text(key: egui::Key, m: egui::Modifiers) -> Option<String> {
     if is_modifier_key(key) {
         return None;
     }
     let mut parts = Vec::new();
     if m.command || m.mac_cmd {
-        parts.push(tl!("Cmd").to_string());
+        parts.push("Cmd");
     }
     if m.ctrl && !m.command {
-        parts.push(tl!("Ctrl").into());
+        parts.push("Ctrl");
     }
     if m.alt {
-        parts.push(tl!("Alt").into());
+        parts.push("Alt");
     }
     if m.shift {
-        parts.push(tl!("Shift").into());
+        parts.push("Shift");
     }
-    let name = match key {
-        egui::Key::Equals => "=",
-        egui::Key::Minus => "-",
-        egui::Key::OpenBracket => "[",
-        egui::Key::CloseBracket => "]",
-        egui::Key::Semicolon => ";",
-        egui::Key::Quote => "'",
-        egui::Key::Plus => "",
-        k => k.name(),
-    };
-    parts.push(name.to_string());
+    // ⇧= types + on a US layout: the key is =, as the dispatcher matches it.
+    parts.push(if key == egui::Key::Plus && m.shift { "=" } else { key.name() });
     prefs::normalize_shortcut(&parts.join("+"))
 }
 
@@ -223,10 +298,18 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
     let mut capture = f.get("capture").and_then(Value::as_bool).unwrap_or(false);
     let mut message = f.get("message").and_then(Value::as_str).unwrap_or("").to_string();
     let mut message_warning = f.get("messageWarning").and_then(Value::as_bool).unwrap_or(false);
-    let items = shortcut_items(app);
-    // The Set row, then the search (the Menus tab searches too).
+    let mut options = dialog_options(f);
+    let items = shortcut_items_with(app, options);
+    let mut shown_for = For::of(f);
+    // The Set row and Shortcuts For, then the search (the Menus tab searches too).
     if tab == 0 {
         set_row(app, ui, f, &mut overrides, &mut alt_overrides, &items, &mut message, &mut message_warning);
+        ui.horizontal(|ui| {
+            ui.label(tl!("Shortcuts For:"));
+            let groups =
+                [(For::All, tl!("All Commands")), (For::Menus, tl!("Application Menus")), (For::Panels, tl!("Panel Menus")), (For::Tools, tl!("Tools"))];
+            crate::widgets::dropdown(ui, "shortcuts-for", tl!("Shortcuts For:"), &mut shown_for, &groups, 160.0);
+        });
         ui.add_space(4.0);
     }
     let mut filter = f.get("filter").and_then(Value::as_str).unwrap_or("").to_string();
@@ -235,6 +318,9 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
         ui.add(egui::TextEdit::singleline(&mut filter).desired_width(260.0).hint_text(tl!("command or shortcut")));
     });
     f.insert("filter".into(), json!(filter));
+    if tab == 1 {
+        ui.label(RichText::new(tl!("Shortcuts are changed on the Keyboard Shortcuts tab")).color(t.text_dim));
+    }
     // Menu path and command label as shown in the menus, in the UI language.
     let shown = |id: &str, label: &str, path: &[String]| -> (Vec<String>, String) {
         let lang = crate::i18n::current();
@@ -339,9 +425,14 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
     let needle = filter.trim();
     egui::ScrollArea::vertical().max_height(420.0).id_salt("shortcuts-scroll").show(ui, |ui| {
         let mut last_top = String::new();
-        egui::Grid::new("shortcut-grid").num_columns(3).spacing([12.0, 3.0]).striped(true).show(ui, |ui| {
+        egui::Grid::new("shortcut-grid").num_columns(if tab == 0 { 3 } else { 4 }).spacing([12.0, 3.0]).striped(true).show(ui, |ui| {
             for (id, label, path, def) in &items {
-                if tab == 1 && crate::tool_shortcuts::tool(id).is_some() {
+                // Only what is in a menu can be hidden or coloured there.
+                let group = For::group(id, path);
+                if tab == 1 && (crate::tool_shortcuts::tool(id).is_some() || group == For::Panels) {
+                    continue;
+                }
+                if tab == 0 && shown_for != For::All && shown_for != group {
                     continue;
                 }
                 let cur = eff(&overrides, id, def);
@@ -415,6 +506,9 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
                         }
                     });
                 } else {
+                    // The item's key, to read: it is changed on the other tab.
+                    let key = cur.as_deref().map(crate::shortcuts::pretty).unwrap_or_default();
+                    ui.label(RichText::new(key).size(12.0).color(t.text_faint));
                     // Edit › Menus, Keyboard Shortcuts, Preferences, Save and Exit always stay (#5096).
                     let hideable = photocraft_engine::prefs::MenuCustomization::hideable(id);
                     let mut visible = !hideable || !hidden.contains(id);
@@ -473,6 +567,13 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
                 message = e;
                 message_warning = false;
             }
+        });
+        // Photoshop's two options below the list: other default keys, applied with OK.
+        ui.horizontal(|ui| {
+            crate::widgets::checkbox(ui, &mut options.legacy_undo, tl!("Use Legacy Undo Shortcuts"))
+                .on_hover_text(tl!("The Undo key toggles the last state; with Alt it steps backward, with Shift forward"));
+            crate::widgets::checkbox(ui, &mut options.legacy_channels, tl!("Use Legacy Channel Shortcuts"))
+                .on_hover_text(tl!("Keys 1, 2 and 3 target the first, second and third channel, and ` the composite"));
         });
     } else if ui.button(tl!("Show All Menu Items")).clicked() {
         hidden.clear();
@@ -540,6 +641,9 @@ pub(super) fn shortcuts_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut
         c["state"] = json!(conflict_state(&overrides, &alt_overrides, &selected, f.get("activeSet")));
     }
     f.insert("conflict".into(), conflict.unwrap_or(Value::Null));
+    f.insert("shortcutsFor".into(), json!(shown_for.name()));
+    f.insert("legacyUndo".into(), json!(options.legacy_undo));
+    f.insert("legacyChannels".into(), json!(options.legacy_channels));
     f.insert("hidden".into(), json!(hidden));
     f.insert("colors".into(), json!(colors));
     f.insert("selected".into(), json!(selected));

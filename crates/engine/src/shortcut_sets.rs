@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::prefs::{Preferences, alternate_keys, normalize_shortcut};
+use crate::prefs::{Preferences, alternate_keys, normalize_shortcut, shortcut_error};
 
 /// The built-in set's name: the default bindings.
 pub const DEFAULTS_NAME: &str = "PhotoCraft Defaults";
@@ -62,11 +62,21 @@ impl ShortcutSet {
         self.apply(&mut p.shortcuts, &mut p.alternate_shortcuts);
     }
 
+    /// The keys in their stored spelling ([`normalize_shortcut`]).
+    fn normalized(mut self) -> Self {
+        for key in self.shortcuts.values_mut().chain(self.alternate_shortcuts.values_mut().flatten()) {
+            if let Some(n) = normalize_shortcut(key) {
+                *key = n;
+            }
+        }
+        self
+    }
+
     /// Check every key (a set from a call or a hand-edited file must not hold garbage).
     fn validate(&self) -> Result<(), String> {
         for (id, k) in &self.shortcuts {
             if !k.is_empty() && normalize_shortcut(k).is_none() {
-                return Err(format!("`{k}` for `{id}` is not a valid shortcut (e.g. Cmd+Shift+N, F7)"));
+                return Err(format!("`{id}`: {}", shortcut_error(k)));
             }
         }
         for (id, keys) in &self.alternate_shortcuts {
@@ -152,7 +162,7 @@ pub fn store(next: &mut Preferences, p: &Value) -> Result<bool, String> {
             let set: ShortcutSet = serde_json::from_value(s.clone()).map_err(|e| format!("set `{name}`: {e}"))?;
             set.validate().map_err(|e| format!("set `{name}`: {e}"))?;
             // Like `saveSet`, a set holds no action keys.
-            sets.insert(name, ShortcutSet::from_bindings(&set.shortcuts, &set.alternate_shortcuts));
+            sets.insert(name, ShortcutSet::from_bindings(&set.shortcuts, &set.alternate_shortcuts).normalized());
         }
         next.shortcut_sets = sets;
         changed = true;
@@ -188,6 +198,32 @@ pub fn store(next: &mut Preferences, p: &Value) -> Result<bool, String> {
         changed = true;
     }
     Ok(changed)
+}
+
+/// The set an imported file's bindings `now` are saved as: the set's own name, else the file's,
+/// else "Imported Shortcuts"; numbered when another set has that name (one holding the same
+/// bindings is that import again). `None` when there is no room for another set.
+pub fn import_name(sets: &BTreeMap<String, ShortcutSet>, set: Option<&str>, file: Option<&str>, now: &ShortcutSet) -> Option<String> {
+    let clean = |name: &str| -> Option<String> {
+        let name: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_NAME).collect();
+        set_name(&name).ok()
+    };
+    let stem = |file: &str| -> Option<String> {
+        let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        clean(base.rsplit_once('.').map_or(base, |(stem, _)| stem))
+    };
+    let base = set.and_then(clean).or_else(|| file.and_then(stem)).unwrap_or_else(|| "Imported Shortcuts".to_string());
+    let name = (1..=MAX_SETS + 1).find_map(|n| {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            let suffix = format!(" {n}");
+            let room = MAX_NAME.saturating_sub(suffix.chars().count());
+            base.chars().take(room).collect::<String>().trim_end().to_string() + &suffix
+        };
+        sets.get(&name).is_none_or(|s| ShortcutSet::from_bindings(&s.shortcuts, &s.alternate_shortcuts) == *now).then_some(name)
+    })?;
+    (sets.contains_key(&name) || sets.len() < MAX_SETS).then_some(name)
 }
 
 /// The sets, the one in use and whether the bindings differ from it, for the command's reply.

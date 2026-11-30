@@ -569,7 +569,8 @@ fn handle_modal_canvas_keys(app: &mut PhotocraftApp, ctx: &egui::Context, focus:
     // focused text field keeps its keys.
     let liquify_focus = (app.distort.liquify.is_some() || app.distort.caf.is_some() || app.distort.select_mask.is_some()) && focus != Focus::None;
     if liquify_focus || !app.ui.dialogs.is_empty() || app.discard.is_some() || app.smart_svg.modal_open() || app.save_options_open() {
-        if focus != Focus::Text {
+        // Keyboard Shortcuts waiting for a key takes them all: ⌘0, ⌘1, ⌘= and ⌘- are keys to assign.
+        if focus != Focus::Text && !crate::prefs_ui::capturing(app) {
             nav_keys(app, ctx);
         }
         return true;
@@ -629,7 +630,8 @@ fn handle_modal_canvas_keys(app: &mut PhotocraftApp, ctx: &egui::Context, focus:
         return true;
     }
     // Move tool / Free Transform: arrows nudge (⇧ ×10, ⌥ duplicates first).
-    if focus == Focus::None && crate::move_mods::arrow_keys(app, ctx) {
+    // An arrow the user gave a command in Keyboard Shortcuts runs that command instead.
+    if focus == Focus::None && !crate::shortcut_dispatch::bound_arrow_pressed(app, ctx) && crate::move_mods::arrow_keys(app, ctx) {
         return true;
     }
     // Moved pixels still floating: ↩ drops them.
@@ -690,9 +692,13 @@ fn handle_pen_and_work_path_keys(app: &mut PhotocraftApp, ctx: &egui::Context, f
     // Backspace/Delete. Once the last anchor is removed, regular Undo works again.
     if app.ui.pen.as_ref().is_some_and(|pen| !pen.knots.is_empty()) {
         let mods = ctx.input(|i| i.modifiers);
-        let command_undo = effective_shortcut(app, "edit.undo", default_shortcut("edit.undo").as_deref())
-            .and_then(|shortcut| parse(&shortcut))
-            .is_some_and(|shortcut| consume(ctx, &shortcut));
+        // With Use Legacy Undo Shortcuts, Toggle Last State's key undoes too.
+        let legacy = app.session.prefs().shortcut_options.legacy_undo.then_some("edit.toggleLastState");
+        let command_undo = std::iter::once("edit.undo")
+            .chain(legacy)
+            .filter_map(|id| effective_shortcut(app, id, default_shortcut(id).as_deref()))
+            .filter_map(|shortcut| parse(&shortcut))
+            .any(|shortcut| consume(ctx, &shortcut));
         let remove = !mods.command
             && !mods.ctrl
             && !mods.shift

@@ -2330,13 +2330,15 @@ fn the_canvas_shows_the_current_frame_through_edits_and_frame_changes() {
     }
     app.run("tools.setBrush", json!({"brush": {"size": 6, "hardness": 1.0}})).unwrap();
     app.ui.tool = Tool::Brush;
+    let ops = std::cell::RefCell::new(Vec::<String>::new());
     let draw = |app: &mut PhotocraftApp, cache: &mut Option<Cache>| {
         let (doc, key) = display_doc(app, 0);
         let st = &app.session.documents()[0];
         let (revision, last) = (st.revision, (st.damage_from(), st.last_damage));
         let dk = canvas_display(app, &doc, None).1;
-        let full = photocraft_compose::render(&doc, doc.bounds()).px;
+        let full = photocraft_compose::render(&doc, doc.bounds()).px.clone();
         let damage = cache.as_ref().and_then(|c| damage_since(app, 0, c.seen, (revision, key), dk, last));
+        let seen = cache.as_ref().map(|c| c.seen);
         let px = match (cache.take(), damage) {
             (Some(mut c), Some(r)) => {
                 for (i, p) in c.px.iter_mut().enumerate() {
@@ -2349,7 +2351,17 @@ fn the_canvas_shows_the_current_frame_through_edits_and_frame_changes() {
             _ => full.clone(),
         };
         let current = doc.timeline.as_ref().unwrap().current;
-        assert!(px == full, "the canvas differs from frame {current}");
+        let wrong: Vec<usize> = (0..px.len()).filter(|&i| px[i] != full[i]).collect();
+        assert!(
+            wrong.is_empty(),
+            "the canvas differs from frame {current} at {:?}..{:?} ({} px): damage {damage:?}, last {last:?}, seen {seen:?}, now {:?}, since the last draw: {:?}",
+            wrong.first().map(|i| (i % 48, i / 48)),
+            wrong.last().map(|i| (i % 48, i / 48)),
+            wrong.len(),
+            (revision, key),
+            ops.borrow()
+        );
+        ops.borrow_mut().clear();
         *cache = Some(Cache { seen: (revision, key ^ dk), px });
     };
     let m = egui::Modifiers::NONE;
@@ -2363,10 +2375,13 @@ fn the_canvas_shows_the_current_frame_through_edits_and_frame_changes() {
     for _ in 0..300 {
         match next(6) {
             0 | 1 => {
-                app.run("timeline.setFrame", json!({"frame": next(5)})).unwrap();
+                let f = next(5);
+                ops.borrow_mut().push(format!("frame {f}"));
+                app.run("timeline.setFrame", json!({"frame": f})).unwrap();
             }
             2 => {
                 let (x, y) = (next(40) as f64, next(40) as f64);
+                ops.borrow_mut().push(format!("stroke {x},{y}"));
                 tool_event(&mut app, ToolEvent::Down { x, y, pressure: 1.0 }, m);
                 for k in 1..4 {
                     if next(2) == 0 {
@@ -2381,9 +2396,11 @@ fn the_canvas_shows_the_current_frame_through_edits_and_frame_changes() {
                 tool_event(&mut app, ToolEvent::Up { x: x + 6.0, y }, m);
             }
             3 => {
+                ops.borrow_mut().push("undo".into());
                 app.run("edit.undo", json!({})).unwrap();
             }
             4 => {
+                ops.borrow_mut().push("move".into());
                 let _ = app.run("layer.translate", json!({"dx": next(5) as i64 - 2, "dy": 1}));
             }
             _ => {}

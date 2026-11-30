@@ -492,6 +492,9 @@ pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods:
 }
 
 fn dispatch_tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
+    if matches!(ev, ToolEvent::Up { .. }) {
+        app.press_refused = false;
+    }
     if consumes_cancelled_vector_event(app, ev) {
         return;
     }
@@ -811,6 +814,9 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
 /// The press-time refusals: a hidden target layer (#571), and for the Brush a locked layer or a
 /// group's pixels. The Brush says why in an alert, as in Photoshop (#11898); the other tools say
 /// a hidden target in the status bar. True when the press is refused.
+///
+/// A press reaches the tool more than once: live tools take it as the button goes down, and egui
+/// reports the same press as a drag, or on release as a click. It gets one alert.
 fn press_refused(app: &mut PhotocraftApp, tool: Tool) -> bool {
     let hidden = hidden_target(app, tool);
     // A video layer showing its original footage, or not showing a frame at all: nothing would
@@ -820,7 +826,9 @@ fn press_refused(app: &mut PhotocraftApp, tool: Tool) -> bool {
         return true;
     }
     if let Some(message) = crate::brush_refusal::alert(app, tool, hidden.is_some()) {
-        crate::brush_refusal::prompt(app, &message);
+        if !std::mem::replace(&mut app.press_refused, true) {
+            crate::brush_refusal::prompt(app, &message);
+        }
         return true;
     }
     if let Some(why) = hidden {

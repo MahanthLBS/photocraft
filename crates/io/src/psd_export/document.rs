@@ -147,6 +147,7 @@ fn export_supported_document(
     if let Some(groups) = link_group_resource(&doc.layers) {
         resources.push(ImageResource::new(ids::LAYER_GROUP_INFO, groups));
     }
+    resources.extend(crate::layer_target::resources(doc, &ex.records, &ex.layer_ids));
     // The pixels are saved as they are shown: never let a reader rotate them again. The XMP and
     // EXIF resolution follow the ResolutionInfo resource, so no copy contradicts it (#1691).
     let ppi = Some((doc.resolution_dpi, doc.resolution_dpi)).filter(|d| d.0 > 0.0);

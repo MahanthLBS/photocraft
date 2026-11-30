@@ -75,8 +75,8 @@ fn rejects_other_xml_and_text() {
 
 #[test]
 fn rows_match_our_commands_by_label_with_photoshop_tie_breaks() {
-    let app = app();
-    let p = plan(&app, &parse(SAMPLE).unwrap());
+    let mut app = app();
+    let p = plan(&mut app, &parse(SAMPLE).unwrap());
     // Photoshop's "..." is our "…"; the dynamic (filter) row is a filter here.
     assert_eq!(p.set.get("filter.blur.gaussianBlur").map(String::as_str), Some("Cmd+Ctrl+Alt+G"));
     // Levels… is Image › Adjustments and Layer › New Adjustment Layer: the one whose default is
@@ -103,14 +103,14 @@ fn rows_match_our_commands_by_label_with_photoshop_tie_breaks() {
 
 #[test]
 fn an_unreadable_shortcut_is_reported_not_imported() {
-    let app = app();
+    let mut app = app();
     let set = super::KysSet {
         name: None,
         commands: vec![KysCommand { name: "Undo".into(), shortcuts: vec!["Cmd+Shift+Ctrl".into()], id: None }],
         tool_keys: 0,
         ..Default::default()
     };
-    let p = plan(&app, &set);
+    let p = plan(&mut app, &set);
     assert!(p.set.is_empty());
     assert_eq!(p.unreadable, vec!["Undo".to_string()]);
 }
@@ -149,7 +149,7 @@ fn import_button_fills_the_dialog_and_ok_applies_the_set() {
     assert!(overrides.get("view.zoomIn").is_none(), "Cmd+= is among the keys, so the default stays: {overrides}");
     let message = field(&h, "message");
     // 9 commands and the Move Tool's V (its own letter: no override).
-    assert_eq!(message, json!("Imported 10 shortcuts from texcuts.kys. Click OK to keep them. 2 commands are not in PhotoCraft."));
+    assert_eq!(message, json!("Imported 10 shortcuts from texcuts.kys as the set texcuts. Click OK to keep them. 2 commands are not in PhotoCraft: Script_6F17BFA7-EFC8-40EA-B850-7B95ED8EA713, Hide Photoshop."));
     assert!(overrides.get("tools.select.move").is_none(), "{overrides}");
     assert_eq!(field(&h, "capture"), json!(false));
     assert_eq!(field(&h, "messageWarning"), json!(false), "an import clears the earlier shortcut conflict warning");
@@ -182,7 +182,7 @@ fn an_opened_kys_file_opens_the_dialog_filled() {
     let d = &app.ui.dialogs[0];
     assert_eq!(d.fields["overrides"]["edit.copy"], json!("F3"));
     assert_eq!(d.fields["overrides"]["filter.blur.gaussianBlur"], json!("Cmd+Ctrl+Alt+G"));
-    assert_eq!(d.fields["message"], json!("Imported 1 shortcuts from more.kys. Click OK to keep them."));
+    assert_eq!(d.fields["message"], json!("Imported 1 shortcut from more.kys as the set more. Click OK to keep it."));
     let bad = crate::preset_files_ui::open(&mut app, "notes.kys", b"hello").unwrap().unwrap_err();
     assert!(bad.contains("not a keyboard shortcut set (.kys)"), "{bad}");
 }

@@ -394,6 +394,9 @@ fn paint_canvas(
     // Live adjustment previews on big documents use a downsampled proxy (see proxy.rs), unless
     // Preferences › Performance › Low Resolution Previews is off.
     let mut on_gpu = false;
+    // How far the GPU canvas draws the image from where `xf` puts it (it snaps the image to whole
+    // pixels): what is drawn over the image from its own texture follows it.
+    let mut gpu_snap = Vec2::ZERO;
     // A flipped or pixel-aspect-corrected view draws through the CPU path (the GPU canvas shader
     // has no mirroring or non-square pixels). Rotation stays on the GPU: it is a view uniform.
     // Reduced-resolution playback draws the frames' reduced copies there too.
@@ -435,6 +438,7 @@ fn paint_canvas(
             hdr: hdr_preview(app, doc),
             offset: [0.0, 0.0],
         };
+        gpu_snap = params.snap_offset(rect, ppp);
         paint_gpu_view(painter, rect, params, &pattern);
     } else if gpu_ok && viewport_pages::show(app, ctx, idx, &xf, view.zoom) {
         // Too large for the document's texture set: the pages in view, rendered in the background.
@@ -458,6 +462,7 @@ fn paint_canvas(
             hdr: hdr_preview(app, doc),
             offset: [0.0, 0.0],
         };
+        gpu_snap = params.snap_offset(rect, ppp);
         paint_gpu_view(painter, rect, params, &pattern);
     } else if gpu_ok && ensure_gpu(app, ctx, idx, redraw_focus(&target_xf, &xf)) {
         on_gpu = true;
@@ -485,6 +490,7 @@ fn paint_canvas(
         } else {
             app.navigator_gpu.remove(&doc.id);
         }
+        gpu_snap = params.snap_offset(rect, ppp);
         paint_gpu_view(painter, rect, params, &pattern);
     } else {
         app.navigator_gpu.remove(&doc.id);
@@ -527,7 +533,9 @@ fn paint_canvas(
     }
     // Channels panel: alpha / Quick Mask overlays and single-channel views (channel_view.rs).
     if let Some(tex) = crate::channel_view::ensure(app, ctx, idx, output) {
-        // Rendered from the live preview, so over the area the preview is shown in.
+        // Rendered from the live preview, so over the area the preview is shown in, exactly: a row of
+        // the colour image left uncovered shows as a coloured line.
+        let xf = over_gpu_image(xf, gpu_snap);
         let a = shown_area;
         if view.rotation.abs() > 0.05 {
             paint_mapped_image_at(
@@ -608,6 +616,12 @@ fn paint_canvas(
     let ants = paint_selection_outline(app, SelectionPaintInput { ctx, painter, ui, view, xf, rect, doc, idx });
 
     (beyond, layer_edges, edge_rect, ants)
+}
+
+/// The mapping for what is drawn over the GPU canvas's image from its own texture: where the
+/// snapped image is (see [`crate::gpu_canvas::ViewParams::snap_offset`]).
+fn over_gpu_image(xf: ViewXform, snap: Vec2) -> ViewXform {
+    ViewXform { rect: xf.rect.translate(snap), ..xf }
 }
 
 struct CanvasNavigationInput<'a> {
@@ -1056,6 +1070,10 @@ fn handle_primary_canvas_input(app: &mut PhotocraftApp, ui: &mut egui::Ui, view:
     handle_canvas_tool_navigation(app, ui, view, input, &mut buttons);
     handle_canvas_tool_stroke(app, ui, input, mods, capture_press, tool_press, &mut buttons);
     handle_canvas_tool_clicks(app, ui, view, input, mods, tool_press, &buttons);
+    // A refused press is over once no button is down: its release can be off the canvas.
+    if !ui.input(|i| i.pointer.any_down()) {
+        app.press_refused = false;
+    }
     crate::tools::type_path_placement::cancel_missing_release(app, ctx);
     // Clear the menu-dismissal flag on the gesture's pointer release, even when the release
     // occurs outside the canvas and produces no `buttons.clicked` event. It sits below (not
@@ -3049,6 +3067,10 @@ mod blend_viewport_regression;
 #[cfg(test)]
 #[path = "canvas/pixel_alignment_tests.rs"]
 mod pixel_alignment_tests;
+
+#[cfg(test)]
+#[path = "canvas/channel_edge_tests.rs"]
+mod channel_edge_tests;
 #[cfg(test)]
 mod lasso_preview_tests {
     use super::*;

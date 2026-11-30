@@ -896,6 +896,10 @@ pub struct Metadata {
     /// Raw PSD global additional-layer-info blocks: (signature, key, data),
     /// e.g. `lnk2` embedded smart-object files, `Patt` patterns, `Txt2`.
     pub psd_global_blocks: Vec<PsdGlobalBlock>,
+    /// The layers selected when the file was saved. An opened document starts on them (and then
+    /// leaves this empty); a save writes the current ones, so selecting layers neither changes a
+    /// document nor enters its history.
+    pub saved_layers: SavedLayers,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -995,6 +999,38 @@ pub struct FileEncoding {
 impl FileEncoding {
     pub fn is_empty(&self) -> bool {
         *self == FileEncoding::default()
+    }
+}
+
+/// The layers selected in the Layers panel when a document's file was saved: the active layer and
+/// every selected one (PSD resources 1024 and 1069). Empty when the file says nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedLayers {
+    pub active: Option<LayerId>,
+    pub selected: Vec<LayerId>,
+}
+
+impl SavedLayers {
+    pub fn is_empty(&self) -> bool {
+        self.active.is_none() && self.selected.is_empty()
+    }
+
+    /// These layers as `doc` has them, the active one among the selected; `None` without an active
+    /// layer, or when it is not in `doc` (the document then starts on its top layer).
+    pub fn in_document(&self, doc: &Document) -> Option<(LayerId, Vec<LayerId>)> {
+        let active = self.active?;
+        let ids: std::collections::HashSet<LayerId> = doc.walk().into_iter().map(|(_, _, l)| l.id).collect();
+        if !ids.contains(&active) {
+            return None;
+        }
+        let mut selected: Vec<LayerId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in self.selected.iter().chain(std::iter::once(&active)) {
+            if ids.contains(id) && seen.insert(*id) {
+                selected.push(*id);
+            }
+        }
+        Some((active, selected))
     }
 }
 

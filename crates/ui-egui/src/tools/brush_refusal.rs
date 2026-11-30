@@ -94,3 +94,7 @@ mod brush_refusal_alert_tests;
 #[cfg(test)]
 #[path = "../sharpen_refusal_alert_tests.rs"]
 mod sharpen_refusal_alert_tests;
+
+#[cfg(test)]
+#[path = "../brush_refusal_press_tests.rs"]
+mod brush_refusal_press_tests;

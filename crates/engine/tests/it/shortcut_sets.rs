@@ -24,7 +24,7 @@ fn a_set_saves_switches_exports_and_imports_back() {
     let r = ks(&mut s, json!({"reset": true, "importKys": xml}));
     assert_eq!(r["overrides"]["edit.copy"], "F9");
     assert_eq!(r["alternateOverrides"]["edit.copy"], json!([]), "Copy's F3 stays removed");
-    assert_eq!(r["modified"], true, "imported over the defaults");
+    assert_eq!((r["activeSet"].as_str(), r["modified"].as_bool()), (Some("Mine"), Some(false)), "the file's set, in use: it is the saved one");
     // Switch back to the saved set; a later unsaved edit marks it modified.
     ks(&mut s, json!({"useSet": "Mine"}));
     let r = ks(&mut s, json!({"set": {"edit.cut": "F8"}}));

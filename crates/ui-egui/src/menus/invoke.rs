@@ -175,6 +175,13 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
     if let Some(r) = crate::variables_ui::menu(app, id, params) {
         return Some(r);
     }
+    // Go to Frame by key or from Edit › Search: type the number in the Timeline's frame field.
+    if id == "timeline.setFrame" && params.as_object().is_none_or(|o| o.is_empty()) {
+        app.ui.timeline.open = true;
+        app.ui.timeline.playing = false;
+        app.ui.timeline.focus_frame = true;
+        return Some(Ok(json!({"open": true})));
+    }
     // Window > Timeline panel.
     if let Some(r) = crate::timeline_ui::menu(app, id, params) {
         return Some(r);

@@ -61,7 +61,8 @@ pub fn load(app: &mut PhotocraftApp) {
     }
 }
 
-/// The save base after loading `stored`: what was loaded, with the keys the shift tool switch
+/// The save base after loading `stored`: what was loaded, with the shortcuts (which load in their
+/// stored spelling) and the keys the shift tool switch
 /// migration may change (#5647) put back as the file had them, the way [`repair_invalid`] puts
 /// back unreadable values. The migrated value and the new version then differ from the base, so
 /// the next save writes them rather than keeping the old value under a newer version. Every other
@@ -79,6 +80,12 @@ fn stored_base(loaded: &Value, stored: &Value) -> Value {
         }
         None => {
             obj.remove("version");
+        }
+    }
+    // Keys saved by name ("Cmd+Comma") load as symbols: the next save writes them that way.
+    for key in ["shortcuts", "alternateShortcuts", "shortcutSets"] {
+        if let Some(v) = stored.get(key) {
+            obj.insert(key.into(), v.clone());
         }
     }
     if let (Some(v), Some(tools)) = (stored.pointer("/tools/useShiftKeyForToolSwitch"), obj.get_mut("tools").and_then(Value::as_object_mut)) {

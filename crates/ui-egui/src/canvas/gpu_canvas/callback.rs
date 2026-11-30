@@ -55,14 +55,9 @@ pub(super) fn tile_screen_aabb(origin: [f32; 2], scale: f32, center: [f32; 2], c
 }
 
 impl CanvasCallback {
-    /// Screen-pixel origin of document (0, 0) (snapped to whole pixels) and device px per doc px.
+    /// [`ViewParams::placement`] in the canvas rect.
     fn placement(&self, ppp: f32) -> ([f32; 2], f32) {
-        let p = &self.params;
-        let scale = p.zoom * ppp;
-        let c = self.rect.center();
-        let ox = (c.x * ppp - p.center[0] * scale).round();
-        let oy = (c.y * ppp - p.center[1] * scale).round();
-        ([ox, oy], scale)
+        self.params.placement(self.rect, ppp)
     }
 
     fn uniforms(&self, screen: [u32; 2], ppp: f32, out_linear: bool, style: &CanvasStyle) -> [f32; VIEW_FLOATS] {

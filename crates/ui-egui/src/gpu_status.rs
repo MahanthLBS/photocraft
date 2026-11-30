@@ -108,7 +108,7 @@ pub const RECOVERY_RETRY_SECS: f64 = 2.0;
 /// preference, and wait until the writes finished (see `Services::flush_autosaves`). `Ok` only when
 /// each of them is known to be on disk.
 fn save_for_recovery(app: &mut PhotocraftApp) -> Result<(), String> {
-    let jobs: Vec<_> = app.session.documents().iter().filter(|d| d.is_dirty()).map(|d| (d.doc.clone(), d.revision, d.path.clone())).collect();
+    let jobs: Vec<_> = app.session.documents().iter().filter(|d| d.is_dirty()).map(|d| (d.document_to_save(), d.revision, d.path.clone())).collect();
     if jobs.is_empty() {
         return Ok(());
     }

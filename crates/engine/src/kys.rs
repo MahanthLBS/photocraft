@@ -9,7 +9,8 @@
 //! Where one label sits in several menus (Levels… under Image › Adjustments and Layer › New
 //! Adjustment Layer; All under Select, Edit › Purge, View › Show), the command whose default is
 //! one of the imported keys wins, then the one that has a default at all, then the first
-//! candidate (the app lists them in Photoshop's menu order). A row's first shortcut becomes the
+//! candidate (the app lists them in Photoshop's menu order). Rows Photoshop names otherwise have an
+//! alias ([`ALIASES`], [`STATE_LABELS`]). A row's first shortcut becomes the
 //! command's main key, unless one of its keys is already the command's default (Zoom In lists
 //! `Cmd++` before `Cmd+=`); its other keys become the command's alternates (#3665: Copy is
 //! `Cmd+C` and `F3`, and importing it must not leave `Cmd+C` unbound). Tool keys match our
@@ -20,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::prefs::normalize_shortcut;
+use crate::prefs::{PrefsStore, ShortcutOptions, normalize_shortcut};
 
 /// A set is a few tens of kilobytes; anything far larger is not one and is not parsed.
 pub const MAX_BYTES: usize = 4 << 20;
@@ -160,6 +161,7 @@ pub struct Plan {
 }
 
 /// One command a row may match: its id, its label and its default shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub id: String,
     pub label: String,
@@ -173,20 +175,60 @@ fn key(label: &str) -> String {
     l.trim_end_matches('…').trim().to_lowercase()
 }
 
+/// Photoshop rows named otherwise here: the row's label ([`key`] form) and our command.
+const ALIASES: &[(&str, &str)] = &[
+    ("camera raw filter", "filter.cameraRaw"),
+    // Edit › Step Forward / Step Backward of older sets and the History panel's menu.
+    ("step forward", "history.stepForward"),
+    ("step backward", "history.stepBackward"),
+    ("undo/redo", "edit.toggleLastState"),
+    ("actual pixels", "view.actualPixels"),
+    ("refine edge", "select.selectAndMask"),
+    ("refine mask", "select.selectAndMask"),
+    ("quit", "file.exit"),
+    ("quit photoshop", "file.exit"),
+    ("exit photoshop", "file.exit"),
+];
+
+/// Photoshop's items that read differently with the layers selected, so a set names them by what
+/// they said when it was saved. They are tried before our labels: Photoshop's "Merge Down" on ⌘E
+/// is its Merge Layers item, and matching our own Merge Down moved ⌘E there.
+const STATE_LABELS: &[(&str, &str)] = &[
+    ("merge down", "layer.mergeLayers"),
+    ("merge group", "layer.mergeLayers"),
+    ("merge layers", "layer.mergeLayers"),
+    ("show layers", "layer.hideLayers"),
+    ("hide layers", "layer.hideLayers"),
+    ("release clipping mask", "layer.createClippingMask"),
+    ("create clipping mask", "layer.createClippingMask"),
+    ("create/release clipping mask", "layer.createClippingMask"),
+];
+
 /// The engine's own candidates: every command in a menu (the engine's, then the shell's), in
-/// command order.
+/// command order, then the panels' menu commands.
 pub fn command_candidates() -> Vec<Candidate> {
     let engine = crate::command_specs().iter().map(|c| (c.id, c.label, c.menu, c.shortcut));
-    engine
-        .chain(crate::shell_commands::SHELL_COMMANDS.iter().copied())
-        .filter(|c| !c.2.is_empty())
-        .map(|(id, label, _, default)| Candidate { id: id.to_string(), label: label.to_string(), default: default.map(str::to_string) })
-        .collect()
+    let all = engine.chain(crate::shell_commands::SHELL_COMMANDS.iter().copied());
+    let menus = all.filter(|c| !c.2.is_empty()).map(|(id, label, _, default)| (id, label, default));
+    let panels = crate::panel_commands::panel_commands().map(|(id, label, _)| (id, label, None));
+    menus.chain(panels).map(|(id, label, default)| Candidate { id: id.to_string(), label: label.to_string(), default: default.map(str::to_string) }).collect()
+}
+
+/// Match a set's rows, as both the Keyboard Shortcuts dialog and `edit.keyboardShortcuts
+/// {"importKys"}` do: the shell's menu items first, in Photoshop's menu order
+/// ([`PrefsStore::menu_commands`]; none without the app), then [`command_candidates`]. A command's
+/// default key is the one it has under `options`.
+pub fn plan_for(store: &PrefsStore, options: ShortcutOptions, set: &KysSet) -> Plan {
+    let candidates = store.menu_commands.iter().cloned().chain(command_candidates()).map(|c| {
+        let default = options.default_for(&c.id, c.default.as_deref()).map(str::to_string);
+        Candidate { default, ..c }
+    });
+    plan(candidates, set)
 }
 
 /// Match the rows to `candidates` (see the module notes for the tie-breaks). One command may be
 /// listed under several labels (the menu's Settings… is the command's General…); under each
-/// label it counts once.
+/// label it counts once. A label of its own wins over an alias of the same command's.
 pub fn plan(candidates: impl IntoIterator<Item = Candidate>, set: &KysSet) -> Plan {
     let mut by_label: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     for c in candidates {
@@ -196,11 +238,17 @@ pub fn plan(candidates: impl IntoIterator<Item = Candidate>, set: &KysSet) -> Pl
         }
     }
     let by_id: HashMap<&str, &(String, Option<String>)> = by_label.values().flatten().map(|c| (c.0.as_str(), c)).collect();
+    let by_alias = |table: &[(&str, &str)], label: &str| -> Option<Vec<(String, Option<String>)>> {
+        let id = table.iter().find(|(l, _)| *l == label)?.1;
+        Some(vec![(*by_id.get(id)?).clone()])
+    };
     let mut plan = Plan::default();
     for row in &set.commands {
+        let label = key(&row.name);
         // A set PhotoCraft wrote names the command itself, whatever its label says.
         let own = row.id.as_deref().and_then(|id| by_id.get(id)).map(|c| vec![(*c).clone()]);
-        let Some(candidates) = own.as_ref().or_else(|| by_label.get(&key(&row.name))) else {
+        let matched = own.or_else(|| by_alias(STATE_LABELS, &label)).or_else(|| by_label.get(&label).cloned()).or_else(|| by_alias(ALIASES, &label));
+        let Some(candidates) = matched else {
             plan.unknown.push(row.name.clone());
             continue;
         };
@@ -216,6 +264,11 @@ pub fn plan(candidates: impl IntoIterator<Item = Candidate>, set: &KysSet) -> Pl
             .or_else(|| candidates.iter().find(|(_, d)| d.is_some()))
             .or_else(|| candidates.first());
         if let Some((id, default)) = pick {
+            // A row named as the command is wins over one that only stands for it.
+            let direct = row.id.is_some() || by_label.get(&label).is_some_and(|c| c.iter().any(|(named, _)| named == id));
+            if !direct && plan.set.contains_key(id) {
+                continue;
+            }
             // A row that lists the command's own default among its keys keeps the default
             // (Zoom In is "Cmd++" then "Cmd+=" in Photoshop; ours is Cmd+=).
             let default = default.as_deref().and_then(normalize_shortcut);
@@ -507,5 +560,88 @@ mod tests {
         let out = write("T", &[Entry { id: "tools.select.pencil".into(), label: "Pencil Tool".into(), tool: true, keys: vec!["F".into()] }]);
         let (keys, _) = plan_tools(tools, &parse(&out).unwrap());
         assert_eq!(keys.get("tools.select.pencil").map(String::as_str), Some("F"));
+    }
+
+    fn rows(rows: &[(&str, &str)]) -> KysSet {
+        let commands = rows.iter().map(|(n, k)| KysCommand { name: n.to_string(), shortcuts: vec![k.to_string()], id: None }).collect();
+        KysSet { commands, ..Default::default() }
+    }
+
+    /// Photoshop's "Merge Down" on ⌘E is its Merge Layers item (it reads Merge Down with one layer
+    /// selected): matching our own Merge Down moved ⌘E there.
+    #[test]
+    fn items_that_change_their_label_match_the_item_not_the_label() {
+        let cands = || {
+            vec![
+                c("layer.mergeDown", "Merge Down", None),
+                c("layer.mergeLayers", "Merge Layers", Some("Cmd+E")),
+                c("layer.hideLayers", "Show Layers", Some("Cmd+,")),
+                c("layer.showLayers", "Show Layers", None),
+                c("layer.createClippingMask", "Create Clipping Mask", Some("Cmd+Alt+G")),
+            ]
+        };
+        for name in ["Merge Down", "Merge Layers", "Merge Group"] {
+            let p = plan(cands(), &rows(&[(name, "Cmd+E")]));
+            assert_eq!(p.set, BTreeMap::from([("layer.mergeLayers".to_string(), "Cmd+E".to_string())]), "{name}");
+            let p = plan(cands(), &rows(&[(name, "F5")]));
+            assert_eq!(p.set.get("layer.mergeLayers").map(String::as_str), Some("F5"), "{name} on another key");
+        }
+        let p = plan(cands(), &rows(&[("Show Layers", "F4"), ("Release Clipping Mask", "F6")]));
+        assert_eq!(p.set.get("layer.hideLayers").map(String::as_str), Some("F4"));
+        assert_eq!(p.set.get("layer.createClippingMask").map(String::as_str), Some("F6"));
+        // Both named: the row with the command's own name decides, whichever comes first.
+        for order in [[("Merge Down", "F5"), ("Merge Layers", "Cmd+E")], [("Merge Layers", "Cmd+E"), ("Merge Down", "F5")]] {
+            assert_eq!(plan(cands(), &rows(&order)).set.get("layer.mergeLayers").map(String::as_str), Some("Cmd+E"));
+        }
+        // A row PhotoCraft wrote names its command.
+        let mut own = rows(&[("Merge Down", "F5")]);
+        own.commands[0].id = Some("layer.mergeDown".into());
+        assert_eq!(plan(cands(), &own).set.get("layer.mergeDown").map(String::as_str), Some("F5"));
+    }
+
+    #[test]
+    fn photoshops_other_names_and_the_panels_commands_match() {
+        let all = command_candidates();
+        let set = rows(&[
+            ("Camera Raw Filter...", "F2"),
+            ("Step Forward", "F5"),
+            ("Step Backward", "F6"),
+            ("Undo/Redo", "Cmd+Z"),
+            ("Actual Pixels", "F7"),
+            ("Next Frame", "F8"),
+            ("New Channel...", "F9"),
+            ("Somebody's Script", "F10"),
+        ]);
+        let cands = all.into_iter().chain([c("filter.cameraRaw", "RAW Develop Filter…", Some("Cmd+Shift+A"))]);
+        let p = plan(cands, &set);
+        let got: Vec<(&str, &str)> = p.set.iter().map(|(id, k)| (id.as_str(), k.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("channel.new", "F9"),
+                ("edit.toggleLastState", "Cmd+Z"),
+                ("filter.cameraRaw", "F2"),
+                ("history.stepBackward", "F6"),
+                ("history.stepForward", "F5"),
+                ("timeline.nextFrame", "F8"),
+                ("view.actualPixels", "F7"),
+            ]
+        );
+        assert_eq!(p.unknown, ["Somebody's Script"], "by name");
+    }
+
+    /// Symbols are written, and both spellings read.
+    #[test]
+    fn punctuation_keys_are_written_as_symbols_and_read_either_way() {
+        assert_eq!(photoshop_key("Cmd+Comma").as_deref(), Some("Cmd+,"));
+        let e = |k: &str| Entry { id: "edit.copy".into(), label: "Copy".into(), tool: false, keys: vec![k.into()] };
+        for key in ["Cmd+Slash", "Cmd+/"] {
+            let xml = write("Mine", &[e(key)]);
+            assert!(xml.contains("<shortcut>Cmd+/</shortcut>"), "{xml}");
+            assert_eq!(plan([c("edit.copy", "Copy", None)], &parse(&xml).unwrap()).set["edit.copy"], "Cmd+/");
+        }
+        for key in ["Cmd+Period", "Cmd+."] {
+            assert_eq!(plan([c("edit.copy", "Copy", None)], &rows(&[("Copy", key)])).set["edit.copy"], "Cmd+.", "{key}");
+        }
     }
 }

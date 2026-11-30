@@ -7,6 +7,10 @@ impl PhotocraftApp {
     /// Run an engine command, reporting errors in the status bar.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let params = if id == "select.findLayers" { crate::layer_filter_ui::find::params_for_run(self, params) } else { params };
+        // What a `.kys` row may name and what can be bound by id: the app's menus as they are now.
+        if id == "edit.keyboardShortcuts" {
+            crate::kys_import::refresh_menu_commands(self);
+        }
         if let Some(result) = delete_layer_prompt::intercept(self, id, &params) {
             return result;
         }

@@ -1,7 +1,34 @@
+use std::collections::{HashMap, HashSet};
+
 use super::cmds::bad;
 use super::files::{file_target, read_text_file, rename_path, writable, write_files_atomically};
-use super::shortcuts::{BindKind, alternate_keys, bindable, bindable_items, conflicts, default_alternates, is_tool, normalize_shortcut, reserved_shortcut};
+use super::shortcuts::{
+    BindKind, ShortcutOptions, alternate_keys, bindable, bindable_items, conflicts, default_alternates, is_tool, normalize_shortcut, reserved_shortcut,
+};
 use super::{MenuCustomization, Preferences, Result, Session, Value, json};
+use crate::kys::Candidate;
+use crate::shortcut_sets::ShortcutSet;
+
+/// An optional true/false param.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(on)) => Ok(Some(*on)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be true or false, got {v}"))),
+    }
+}
+
+/// What can be bound, with its default key under `options`: every bindable id (a key only the menus
+/// know is its default too), then the shell's other menu items (Window › Timeline…;
+/// [`super::PrefsStore::menu_commands`]).
+fn default_keys(menu: &[Candidate], options: ShortcutOptions) -> Vec<(String, Option<String>)> {
+    let in_menu: HashMap<&str, Option<&str>> = menu.iter().map(|c| (c.id.as_str(), c.default.as_deref())).collect();
+    let own = bindable().map(|(id, def)| (id, def.or_else(|| in_menu.get(id).copied().flatten())));
+    let own: Vec<(&str, Option<&str>)> = own.collect();
+    let ids: HashSet<&str> = own.iter().map(|(id, _)| *id).collect();
+    let more = menu.iter().map(|c| (c.id.as_str(), c.default.as_deref())).filter(|(id, _)| !ids.contains(id));
+    own.iter().copied().chain(more).map(|(id, def)| (id.to_string(), options.default_for(id, def).map(str::to_string))).collect()
+}
 
 /// Edit › Keyboard Shortcuts (engine part): list, change and reset application shortcuts.
 pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
@@ -10,6 +37,16 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = s.prefs().clone();
     // A set loads first, so the call's other changes apply on top of it.
     let mut changed = crate::shortcut_sets::load(&mut next, p).map_err(|e| bad(cmd, e))?;
+    if let Some(on) = flag(p, "legacyUndo", cmd)? {
+        next.shortcut_options.legacy_undo = on;
+        changed = true;
+    }
+    if let Some(on) = flag(p, "legacyChannels", cmd)? {
+        next.shortcut_options.legacy_channels = on;
+        changed = true;
+    }
+    let options = next.shortcut_options;
+    let table = default_keys(&s.prefs.menu_commands, options);
     if let Some(r) = p.get("reset") {
         match r {
             Value::Bool(true) => {
@@ -29,7 +66,8 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A Photoshop `.kys` set (`importKys`, its XML text) becomes `set` and `alternates` entries,
     // matched by label (`crate::kys`); a key equal to the command's default restores the
-    // default, and keys given in `set` / `alternates` as well win over the file's.
+    // default, and keys given in `set` / `alternates` as well win over the file's. The bindings as
+    // they end up are a named set (the file's), in use.
     let imported;
     let mut import = None;
     let p = match p.get("importKys") {
@@ -47,7 +85,7 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, "`importKys` is the text of a .kys file, or {\"path\": …}")),
             };
             let set = crate::kys::parse(xml).map_err(|e| bad(cmd, e))?;
-            let plan = crate::kys::plan(crate::kys::command_candidates(), &set);
+            let plan = crate::kys::plan_for(&s.prefs, options, &set);
             let mut merged = serde_json::Map::new();
             // A key the system reserves is left out (reported as `reserved`), not a failed import.
             let mut skipped: Vec<String> = Vec::new();
@@ -58,7 +96,7 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 !bad
             }) {
-                let default = crate::command_specs().iter().find(|c| c.id == id).and_then(|c| c.shortcut).and_then(normalize_shortcut);
+                let default = table.iter().find(|(c, _)| c == id).and_then(|(_, def)| def.as_deref()).and_then(normalize_shortcut);
                 merged.insert(id.clone(), if default.as_deref() == Some(sc.as_str()) { Value::Null } else { json!(sc) });
             }
             // Tool keys: a tool's own letter restores it (and its Shift cycling).
@@ -89,6 +127,7 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
                 "tools": tool_keys,
                 "unknownTools": unknown_tools,
                 "reserved": skipped,
+                "file": v.get("path"),
                 "windows": set.windows,
             }));
             let mut with_import = p.clone();
@@ -108,7 +147,19 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => &empty,
         Some(v) => v.as_object().ok_or_else(|| bad(cmd, "`alternates` maps command ids to lists of shortcuts"))?,
     };
-    changed |= apply_shortcut_changes(&mut next, p, set, alts, cmd)?;
+    changed |= apply_shortcut_changes(&mut next, p, set, alts, cmd, &table)?;
+    if let Some(import) = import.as_mut()
+        && ["saveSet", "sets", "activeSet"].iter().all(|k| p.get(*k).is_none())
+    {
+        let now = ShortcutSet::of(&next);
+        let name = crate::shortcut_sets::import_name(&next.shortcut_sets, import["name"].as_str(), import["file"].as_str(), &now);
+        import["setName"] = json!(name);
+        if let Some(name) = name {
+            next.shortcut_sets.insert(name.clone(), now);
+            next.shortcut_set = name;
+            changed = true;
+        }
+    }
     // Then the sets are saved, deleted or switched, from the bindings as they now stand.
     changed |= crate::shortcut_sets::store(&mut next, p).map_err(|e| bad(cmd, e))?;
     // The reply and the exports read the bindings as they will be; they are committed only once
@@ -124,6 +175,7 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
                 || prefs.alternate_shortcuts.contains_key(c.0)
         })
         .map(|(id, label, menu, def, kind)| {
+            let def = options.default_for(id, def);
             let main = prefs.shortcut(id, def);
             let defaults: Vec<&str> = default_alternates(id).collect();
             let mut v = json!({"id": id, "label": label, "menu": menu, "default": def, "shortcut": main, "alternates": prefs.alternates(id, main)});
@@ -140,6 +192,7 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let mut bindings: Vec<(&str, String)> = Vec::new();
     for (id, def) in bindable() {
+        let def = options.default_for(id, def);
         let main = prefs.shortcut(id, def);
         bindings.extend(main.map(|m| (id, m.to_string())));
         bindings.extend(prefs.alternates(id, main).into_iter().map(|k| (id, k)));
@@ -150,7 +203,14 @@ pub(super) fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, ids)| !ids.iter().all(|id| is_tool(id)))
         .map(|(sc, ids)| json!({"shortcut": sc, "commands": ids}))
         .collect();
-    let mut out = json!({"overrides": prefs.shortcuts, "alternateOverrides": prefs.alternate_shortcuts, "commands": list, "conflicts": conflicts});
+    let mut out = json!({
+        "overrides": prefs.shortcuts,
+        "alternateOverrides": prefs.alternate_shortcuts,
+        "commands": list,
+        "conflicts": conflicts,
+        "legacyUndo": options.legacy_undo,
+        "legacyChannels": options.legacy_channels,
+    });
     if let (Some(o), Value::Object(sets)) = (out.as_object_mut(), crate::shortcut_sets::describe(prefs)) {
         o.extend(sets);
     }
@@ -210,11 +270,13 @@ fn apply_shortcut_changes(
     set: &serde_json::Map<String, Value>,
     alts: &serde_json::Map<String, Value>,
     cmd: &str,
+    table: &[(String, Option<String>)],
 ) -> Result<bool> {
     if set.is_empty() && alts.is_empty() {
         return Ok(false);
     }
     let allow_unknown = p.get("allowUnknown").and_then(Value::as_bool).unwrap_or(false);
+    let known = |id: &str| table.iter().any(|(b, _)| b == id);
     // Reserved system keys can't be bound, by hand or from a file.
     let reserved = |v: &Value| -> Option<String> {
         let keys = match v {
@@ -227,13 +289,13 @@ fn apply_shortcut_changes(
         return Err(bad(cmd, format!("`{k}` (for `{id}`) is reserved by the system and can't be assigned")));
     }
     for (id, v) in set {
-        if !bindable().any(|(b, _)| b == id) && !allow_unknown {
+        if !known(id) && !allow_unknown {
             return Err(bad(cmd, format!("unknown command `{id}`")));
         }
         next.set(&format!("shortcuts.{id}"), v.clone()).map_err(|e| bad(cmd, e))?;
     }
     for (id, v) in alts {
-        if !bindable().any(|(b, _)| b == id) && default_alternates(id).next().is_none() && !allow_unknown {
+        if !known(id) && default_alternates(id).next().is_none() && !allow_unknown {
             return Err(bad(cmd, format!("unknown command `{id}`")));
         }
         next.set(&format!("alternateShortcuts.{id}"), v.clone()).map_err(|e| bad(cmd, e))?;
@@ -247,7 +309,7 @@ fn apply_shortcut_changes(
             .chain(alts.iter().flat_map(|(id, v)| alternate_keys(v).unwrap_or_default().into_iter().map(move |k| (id.as_str(), k))))
             .collect();
         for (id, sc) in assigned {
-            for (c, def) in bindable() {
+            for (c, def) in table.iter().map(|(c, def)| (c.as_str(), def.as_deref())) {
                 // Tools may share a key: they cycle with Shift, as Photoshop's groups do.
                 if is_tool(id) && is_tool(c) {
                     continue;

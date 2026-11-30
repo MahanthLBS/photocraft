@@ -339,7 +339,9 @@ pub(crate) fn damage_since(
     // this cache hadn't shown yet (usually nothing), not the stroke's whole bounding box.
     // Only a cache drawn at the stroke's own start: while the stroke was live, a cache drawn since
     // the playhead moved would hold another frame's pixels under it.
+    // And only for the document itself: another stroke begun since has dabs of its own to draw.
     if seen.0 + 1 == now.0
+        && now.1 == 0
         && let Some(st) = app.session.documents().get(idx)
         && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0 && c.from == seen.0)
         && let Some(r) = c.since(seen.1 ^ display_key)

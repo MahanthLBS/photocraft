@@ -142,6 +142,31 @@ pub struct ViewParams {
     pub offset: [f32; 2],
 }
 
+impl ViewParams {
+    /// Where the view puts document (0, 0) in `rect`, in screen pixels, unrotated and not snapped,
+    /// and device pixels per document pixel.
+    fn mapped_origin(&self, rect: egui::Rect, ppp: f32) -> ([f32; 2], f32) {
+        let scale = self.zoom * ppp;
+        let c = rect.center();
+        ([c.x * ppp - self.center[0] * scale, c.y * ppp - self.center[1] * scale], scale)
+    }
+
+    /// [`Self::mapped_origin`] as the shader draws it: snapped to whole pixels.
+    fn placement(&self, rect: egui::Rect, ppp: f32) -> ([f32; 2], f32) {
+        let (origin, scale) = self.mapped_origin(rect, ppp);
+        (origin.map(f32::round), scale)
+    }
+
+    /// How far (in egui points) the snapped image is drawn from where the view maps it. An image
+    /// drawn over the document with the view's own mapping would miss up to half a pixel of it on
+    /// one side: shift it by this.
+    pub fn snap_offset(&self, rect: egui::Rect, ppp: f32) -> egui::Vec2 {
+        let ([x, y], _) = self.mapped_origin(rect, ppp);
+        let offset = egui::vec2(x.round() - x, y.round() - y) / ppp;
+        if offset.is_finite() { offset } else { egui::Vec2::ZERO }
+    }
+}
+
 /// When high-bit documents get an `Rgba16Float` canvas texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HighPolicy {

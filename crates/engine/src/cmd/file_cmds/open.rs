@@ -123,17 +123,23 @@ pub(super) fn close_others(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn revert(s: &mut Session) -> Result<Value> {
     let path = s.active().and_then(|d| d.path.clone()).ok_or(EngineError::Other("the document has never been saved".into()))?;
     let bytes = read_file(&path)?;
-    let fresh = import_opened(s, &file_name(&path), &bytes)?;
+    let mut fresh = import_opened(s, &file_name(&path), &bytes)?;
+    // As when the file is opened: on the layers it was saved with.
+    let saved = std::mem::take(&mut fresh.metadata.saved_layers).in_document(&fresh);
+    let active_layer = saved.as_ref().map(|(active, _)| *active);
     s.edit("Revert", |doc, active| {
         let (id, name) = (doc.id, doc.name.clone());
         *doc = fresh;
         // Keep the identity (colour state, views and caches are keyed by it) and the tab name.
         doc.id = id;
         doc.name = name;
-        *active = doc.top_layer();
+        *active = active_layer.or_else(|| doc.top_layer());
         Ok(())
     })?;
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
+    if let Some((_, selected)) = saved {
+        st.selected_layers = selected;
+    }
     st.saved_revision = st.revision;
     Ok(json!({"path": path, "layers": st.doc.layers.len()}))
 }

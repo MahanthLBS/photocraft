@@ -396,10 +396,153 @@ fn shortcuts_normalise_and_detect_conflicts() {
     // #6827: multi-word key names keep egui's spelling (Title case made `Pageup`, matching no key).
     assert_eq!(normalize_shortcut("shift+pageup").as_deref(), Some("Shift+PageUp"));
     assert_eq!(normalize_shortcut("Ctrl+Alt+PAGEDOWN").as_deref(), Some("Ctrl+Alt+PageDown"));
-    assert_eq!(normalize_shortcut("Cmd+openbracket").as_deref(), Some("Cmd+OpenBracket"));
+    assert_eq!(normalize_shortcut("Cmd+openbracket").as_deref(), Some("Cmd+["));
     assert_eq!(normalize_shortcut("home").as_deref(), Some("Home"));
     let c = conflicts([("a", "Cmd+J"), ("b", "cmd+j"), ("c", "Cmd+K")]);
     assert_eq!(c, vec![("Cmd+J".to_string(), vec!["a".to_string(), "b".to_string()])]);
+}
+
+/// A punctuation key has one stored spelling, its symbol: "Cmd+Comma" (what the dialog stored)
+/// never clashed with Hide Layers' "Cmd+,".
+#[test]
+fn punctuation_keys_are_stored_as_symbols() {
+    for (name, symbol) in [
+        ("Comma", ","),
+        ("Period", "."),
+        ("Slash", "/"),
+        ("Backslash", "\\"),
+        ("Backtick", "`"),
+        ("Semicolon", ";"),
+        ("Quote", "'"),
+        ("Minus", "-"),
+        ("Equals", "="),
+        ("OpenBracket", "["),
+        ("CloseBracket", "]"),
+        ("Plus", "+"),
+    ] {
+        for mods in ["", "Cmd+", "Alt+", "Cmd+Alt+"] {
+            let want = Some(format!("{mods}{symbol}"));
+            assert_eq!(normalize_shortcut(&format!("{mods}{name}")), want, "{mods}{name}");
+            assert_eq!(normalize_shortcut(&format!("{mods}{}", name.to_lowercase())), want, "{mods}{name}, lower case");
+            assert_eq!(normalize_shortcut(&format!("{mods}{symbol}")), want, "{mods}{symbol}");
+        }
+    }
+    // With Shift, one press has one spelling.
+    for (typed, base) in [("?", "/"), ("Questionmark", "/"), ("|", "\\"), (":", ";"), ("{", "["), ("CloseCurlyBracket", "]"), ("!", "1")] {
+        assert_eq!(normalize_shortcut(&format!("Cmd+Shift+{typed}")), Some(format!("Cmd+Shift+{base}")), "{typed}");
+    }
+    let c = conflicts([("a", "Cmd+Comma"), ("b", "Cmd+,"), ("c", "Cmd+.")]);
+    assert_eq!(c, vec![("Cmd+,".to_string(), vec!["a".to_string(), "b".to_string()])]);
+}
+
+/// A name no key press has would be stored and never fire: it is refused, saying why.
+#[test]
+fn only_real_key_names_are_shortcuts() {
+    for (name, want) in [
+        ("ArrowLeft", "ArrowLeft"),
+        ("arrowright", "ArrowRight"),
+        ("Arrowup", "ArrowUp"),
+        ("ArrowDown", "ArrowDown"),
+        // egui's names for them, as the dialog stored a captured arrow.
+        ("Right", "ArrowRight"),
+        ("f13", "F13"),
+        ("return", "Enter"),
+        ("7", "7"),
+    ] {
+        assert_eq!(normalize_shortcut(name).as_deref(), Some(want), "{name}");
+        assert_eq!(normalize_shortcut(&format!("Shift+Alt+{name}")), Some(format!("Alt+Shift+{want}")), "{name}");
+    }
+    let mut s = session();
+    let before = s.prefs().clone();
+    for bad in ["→", "Rightt", "Foo", "Cmd+F0", "F36", "F01", "É", "Cmd+Shift+Up Arrow"] {
+        assert_eq!(normalize_shortcut(bad), None, "{bad}");
+        for p in [json!({"set": {"edit.copy": bad}}), json!({"alternates": {"edit.copy": [bad]}}), json!({"sets": {"A": {"shortcuts": {"edit.copy": bad}}}})] {
+            let e = s.execute("edit.keyboardShortcuts", p.clone()).unwrap_err().to_string();
+            assert!(e.contains("no key is named"), "{bad}: {e}");
+        }
+        assert!(s.execute("prefs.set", json!({"path": "shortcuts.edit.copy", "value": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.prefs(), &before, "a refused key changes nothing");
+    // Two keys, or none, are no shortcut either: no key is blamed.
+    assert!(!shortcut_error("Cmd+A+B").contains("no key"), "{}", shortcut_error("Cmd+A+B"));
+    let r = s.execute("edit.keyboardShortcuts", json!({"set": {"timeline.nextFrame": "ArrowRight"}})).unwrap();
+    assert_eq!(r["overrides"]["timeline.nextFrame"], "ArrowRight");
+}
+
+/// Settings saved with the word names load as symbols, in the bindings and in every set, and the
+/// command a key was moved off by such a name no longer shows it.
+#[test]
+fn saved_word_names_load_as_symbols() {
+    let mut s = session();
+    let saved = json!({
+        "shortcuts": {"layer.groupLayers": "Cmd+Comma", "edit.fill": "Shift+Left", "edit.cut": "Cmd+→", "edit.paste": ""},
+        "alternateShortcuts": {"edit.copy": ["Cmd+Slash", "F3", "Nonsense"]},
+        "shortcutSets": {"Mine": {"shortcuts": {"layer.groupLayers": "Cmd+Comma"}, "alternateShortcuts": {"edit.copy": ["Alt+Period"]}}},
+        "shortcutSet": "Mine",
+    });
+    let invalid = s.load_prefs_json(&saved.to_string()).unwrap();
+    let p = s.prefs();
+    assert_eq!(p.shortcuts["layer.groupLayers"], "Cmd+,");
+    assert_eq!(p.shortcuts["edit.fill"], "Shift+ArrowLeft");
+    assert_eq!(p.shortcuts["edit.paste"], "", "a removed default stays removed");
+    assert_eq!(p.shortcuts["layer.hideLayers"], "", "Hide Layers' key was given to Group Layers");
+    assert_eq!(p.alternate_shortcuts["edit.copy"], ["Cmd+/", "F3"]);
+    assert_eq!(p.shortcuts["layer.lockLayers"], "", "and Lock Layers' to Copy");
+    let mine = &p.shortcut_sets["Mine"];
+    assert_eq!((mine.shortcuts["layer.groupLayers"].as_str(), mine.shortcuts["layer.hideLayers"].as_str()), ("Cmd+,", ""));
+    assert_eq!(mine.alternate_shortcuts["edit.copy"], ["Alt+."]);
+    // A key nothing matches is back to its default, and named.
+    assert!(!p.shortcuts.contains_key("edit.cut"));
+    let named: Vec<(String, Value)> = invalid.iter().map(|i| (i.path(), i.value.clone())).collect();
+    assert_eq!(named, [("shortcuts.edit.cut".to_string(), json!("Cmd+→")), ("alternateShortcuts.edit.copy".to_string(), json!("Nonsense"))]);
+    // What is loaded saves and loads again as it is.
+    let again = s.prefs().clone();
+    let mut t = session();
+    assert!(t.load_prefs_json(&s.prefs_to_json()).unwrap().is_empty());
+    assert_eq!(t.prefs(), &again);
+}
+
+/// Photoshop's two options change default keys only: nothing without them, and a key the user
+/// set stays.
+#[test]
+fn legacy_options_change_the_default_keys() {
+    let mut s = session();
+    let key = |s: &Session, id: &str| -> Option<String> {
+        let shell = crate::shell_commands::SHELL_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3);
+        let def = crate::commands::find(id).and_then(|c| c.shortcut).or(shell);
+        s.prefs().shortcut(id, def).map(str::to_string)
+    };
+    let keys = |s: &Session, ids: &[&str]| -> Vec<Option<String>> { ids.iter().map(|id| key(s, id)).collect() };
+    let some = |keys: &[&str]| -> Vec<Option<String>> { keys.iter().map(|k| Some(k.to_string())).collect() };
+    let undo = ["edit.undo", "edit.redo", "edit.toggleLastState"];
+    let channels = ["channel.target.composite", "channel.target.slot3", "channel.target.slot4", "channel.target.slot5"];
+    assert_eq!(keys(&s, &undo), some(&["Cmd+Z", "Cmd+Shift+Z", "Cmd+Alt+Z"]), "off by default");
+    assert_eq!(keys(&s, &channels), some(&["Cmd+2", "Cmd+3", "Cmd+4", "Cmd+5"]));
+
+    let r = s.execute("edit.keyboardShortcuts", json!({"legacyUndo": true, "filter": "edit.undo"})).unwrap();
+    assert_eq!((r["legacyUndo"].clone(), r["legacyChannels"].clone(), r["overrides"].clone()), (json!(true), json!(false), json!({})));
+    assert_eq!(r["commands"][0]["default"], "Cmd+Alt+Z", "{r}");
+    assert_eq!(keys(&s, &undo), some(&["Cmd+Alt+Z", "Cmd+Shift+Z", "Cmd+Z"]));
+    let r = s.execute("edit.keyboardShortcuts", json!({"legacyChannels": true})).unwrap();
+    assert!(r["conflicts"].as_array().unwrap().iter().all(|c| !c["shortcut"].as_str().unwrap().contains(['Z', '1', '2', '3', '4', '5'])), "{}", r["conflicts"]);
+    assert_eq!(keys(&s, &channels), some(&["Cmd+`", "Cmd+1", "Cmd+2", "Cmd+3"]));
+    assert_eq!(key(&s, "view.actualPixels"), None, "⌘1 is the first channel's");
+    assert_eq!(s.prefs().alternates("view.actualPixels", None), ["Cmd+Alt+0"]);
+
+    // A key given to another command is taken from its legacy owner.
+    let r = s.execute("edit.keyboardShortcuts", json!({"set": {"edit.fill": "Cmd+1"}})).unwrap();
+    assert_eq!(r["overrides"]["channel.target.slot3"], "", "{}", r["overrides"]);
+    s.execute("edit.keyboardShortcuts", json!({"reset": true})).unwrap();
+    assert_eq!(key(&s, "channel.target.slot3").as_deref(), Some("Cmd+1"), "Reset All keeps the options");
+    // Saved and loaded, then off again.
+    let mut t = session();
+    t.load_prefs_json(&s.prefs_to_json()).unwrap();
+    assert_eq!(t.prefs().shortcut_options, ShortcutOptions { legacy_undo: true, legacy_channels: true });
+    t.execute("edit.keyboardShortcuts", json!({"legacyUndo": false, "legacyChannels": false})).unwrap();
+    assert_eq!(keys(&t, &undo), some(&["Cmd+Z", "Cmd+Shift+Z", "Cmd+Alt+Z"]));
+    for p in [json!({"legacyUndo": "yes"}), json!({"legacyChannels": 1})] {
+        assert!(t.execute("edit.keyboardShortcuts", p.clone()).is_err(), "{p}");
+    }
 }
 
 #[test]

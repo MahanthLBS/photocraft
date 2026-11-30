@@ -8,6 +8,10 @@ use super::{Deserialize, Map, Preferences, Serialize, Value};
 pub struct PrefsStore {
     values: Preferences,
     rev: u64,
+    /// The shell's menu items, in menu order (none without the app): what Edit › Keyboard Shortcuts
+    /// can bind besides the engine's own commands, and what a `.kys` row may name
+    /// ([`crate::kys::plan_for`]). Not a preference: the app fills it in.
+    pub menu_commands: Vec<crate::kys::Candidate>,
 }
 
 impl PrefsStore {

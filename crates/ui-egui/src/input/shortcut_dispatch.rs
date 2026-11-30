@@ -114,6 +114,27 @@ pub fn bindings(app: &PhotocraftApp) -> Vec<(String, KeyboardShortcut)> {
     all
 }
 
+/// Was an arrow key pressed this frame that the user gave a command in Edit › Keyboard Shortcuts?
+/// The arrows nudge with the Move tool and turn the brush; a key assigned there is the user's
+/// choice, so it runs its command first.
+pub(crate) fn bound_arrow_pressed(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    let arrow = |k: Key| matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+    let pressed: Vec<(Key, egui::Modifiers)> = ctx.input(|i| {
+        let press = |e: &egui::Event| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } if arrow(*key) => Some((*key, *modifiers)),
+            _ => None,
+        };
+        i.events.iter().filter_map(press).collect()
+    });
+    // Free Transform keeps its arrows.
+    if pressed.is_empty() || app.ui.transform.is_some() {
+        return false;
+    }
+    let prefs = app.session.prefs();
+    let assigned = prefs.shortcuts.values().chain(prefs.alternate_shortcuts.values().flatten()).filter_map(|s| parse(s)).filter(|sc| arrow(sc.logical_key));
+    assigned.into_iter().any(|sc| pressed.iter().any(|(key, mods)| key_matches(&sc, *key, *mods)))
+}
+
 /// Where keyboard focus is: nowhere (the canvas), on a widget (a slider, the Curves graph, a
 /// button reached with Tab), or in a text field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

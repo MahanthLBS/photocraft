@@ -79,6 +79,9 @@ pub struct DocM {
     /// The JPEG quality / WebP encoding File › Save reuses.
     #[serde(default, skip_serializing_if = "photocraft_doc::FileEncoding::is_empty")]
     pub file_encoding: photocraft_doc::FileEncoding,
+    /// The layers selected when the file was saved (ids remapped on load; absent in older files).
+    #[serde(default, skip_serializing_if = "SavedLayersM::is_empty")]
+    pub saved_layers: SavedLayersM,
     /// Image › Analysis: measurement scale, count groups, ruler.
     #[serde(default)]
     pub measurement: photocraft_doc::Measurement,
@@ -91,6 +94,20 @@ pub struct DocM {
     /// Web slices (user and layer-based; layer ids are remapped on load).
     #[serde(default, skip_serializing_if = "photocraft_doc::Slices::is_empty")]
     pub slices: photocraft_doc::Slices,
+}
+
+/// The layers selected when the file was saved.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedLayersM {
+    pub active: Option<u64>,
+    pub selected: Vec<u64>,
+}
+
+impl SavedLayersM {
+    pub fn is_empty(&self) -> bool {
+        self.active.is_none() && self.selected.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

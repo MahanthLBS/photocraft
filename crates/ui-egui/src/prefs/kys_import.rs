@@ -17,19 +17,32 @@ use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 pub use photocraft_engine::kys::{KysCommand, KysSet, MAX_BYTES, Plan, parse};
+use photocraft_engine::prefs::{self, ShortcutOptions};
+use photocraft_engine::shortcut_sets::ShortcutSet;
+
+/// Hand the engine the app's menu items, in menu order: what a `.kys` row may name besides the
+/// engine's own commands (Window › Timeline, Channels, Info…). The dialog's import and
+/// `edit.keyboardShortcuts {"importKys"}` (agents, the control channel) then match the same rows,
+/// and any menu item can be bound by id.
+pub fn refresh_menu_commands(app: &mut PhotocraftApp) {
+    let items: Vec<photocraft_engine::kys::Candidate> = crate::menus::menu_items(app)
+        .into_iter()
+        .filter(|i| i.label != "---" && crate::menus::is_live(&i.id))
+        .map(|i| photocraft_engine::kys::Candidate { default: crate::shortcuts::default_shortcut(&i.id), id: i.id, label: i.label })
+        .collect();
+    app.session.prefs.menu_commands = items;
+}
 
 /// Match the rows to our commands: the menus' items first, then engine commands the menus list
-/// under another label (Preferences › General… is the Settings… item).
-pub fn plan(app: &PhotocraftApp, set: &KysSet) -> Plan {
-    use photocraft_engine::kys::Candidate;
-    let items = crate::menus::menu_items(app);
-    let menu = items.iter().filter(|i| i.label != "---" && crate::menus::is_live(&i.id)).map(|i| Candidate {
-        id: i.id.clone(),
-        label: i.label.clone(),
-        default: crate::shortcuts::default_shortcut(&i.id),
-    });
-    let specs = photocraft_engine::kys::command_candidates().into_iter().map(|c| Candidate { default: crate::shortcuts::default_shortcut(&c.id), ..c });
-    photocraft_engine::kys::plan(menu.chain(specs), set)
+/// under another label (Preferences › General… is the Settings… item) and the panels' commands.
+pub fn plan(app: &mut PhotocraftApp, set: &KysSet) -> Plan {
+    let options = app.session.prefs().shortcut_options;
+    plan_with(app, options, set)
+}
+
+fn plan_with(app: &mut PhotocraftApp, options: ShortcutOptions, set: &KysSet) -> Plan {
+    refresh_menu_commands(app);
+    photocraft_engine::kys::plan_for(&app.session.prefs, options, set)
 }
 
 /// The set's tool keys matched to our tools by name (Photoshop's names are ours): tool
@@ -38,21 +51,65 @@ pub fn plan_tools(set: &KysSet) -> (BTreeMap<String, String>, Vec<String>) {
     photocraft_engine::kys::plan_tools(photocraft_engine::shell_commands::TOOLS.iter().map(|t| (t.0, t.1)), set)
 }
 
+/// Names listed in a message: all of them, or the first ones and how many more.
+fn name_list(names: &[&String]) -> String {
+    const MOST: usize = 20;
+    let shown = names.iter().take(MOST).map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(MOST) {
+        0 => shown,
+        more => crate::i18n::fmt(tl!("{names} and {n} more"), &[("names", &shown), ("n", &more.to_string())]),
+    }
+}
+
+/// What an import did, for the dialog: how many shortcuts, then the rows left out, by name.
+fn report(plan: &Plan, tools: usize, unknown_tools: &[String], file: &str, set_name: Option<&str>) -> String {
+    let n = plan.set.len() + tools;
+    let mut parts = Vec::new();
+    parts.push(match (n, set_name) {
+        (1, Some(set)) => crate::i18n::fmt(tl!("Imported 1 shortcut from {file} as the set {set}. Click OK to keep it."), &[("file", file), ("set", set)]),
+        (_, Some(set)) => crate::i18n::fmt(
+            tl!("Imported {n} shortcuts from {file} as the set {set}. Click OK to keep them."),
+            &[("n", &n.to_string()), ("file", file), ("set", set)],
+        ),
+        (1, None) => crate::i18n::fmt(tl!("Imported 1 shortcut from {file}. Click OK to keep it."), &[("file", file)]),
+        (_, None) => crate::i18n::fmt(tl!("Imported {n} shortcuts from {file}. Click OK to keep them."), &[("n", &n.to_string()), ("file", file)]),
+    });
+    let unknown: Vec<&String> = plan.unknown.iter().chain(unknown_tools).collect();
+    match unknown.len() {
+        0 => {}
+        1 => parts.push(crate::i18n::fmt(tl!("1 command is not in PhotoCraft: {names}."), &[("names", &name_list(&unknown))])),
+        n => parts.push(crate::i18n::fmt(tl!("{n} commands are not in PhotoCraft: {names}."), &[("n", &n.to_string()), ("names", &name_list(&unknown))])),
+    }
+    if !plan.unreadable.is_empty() {
+        let names: Vec<&String> = plan.unreadable.iter().collect();
+        parts.push(crate::i18n::fmt(tl!("These have a key PhotoCraft can't read: {names}."), &[("names", &name_list(&names))]));
+    }
+    parts.join(" ")
+}
+
 /// Put the plan into the open Keyboard Shortcuts dialog (opening one when none is), as
 /// overrides the OK button applies: a key equal to the command's default clears its override.
 /// Returns the dialog id and the plan as JSON.
 pub fn import_text(app: &mut PhotocraftApp, file_name: &str, text: &str) -> Result<Value, String> {
     let set = parse(text).map_err(|e| format!("{file_name}: {e}"))?;
-    let plan = plan(app, &set);
-    let (tool_keys, unknown_tools) = plan_tools(&set);
     let id = match app.ui.dialogs.iter().find(|d| d.fields.get("__prefsui").and_then(Value::as_str) == Some("shortcuts")) {
         Some(d) => d.id,
         None => crate::prefs_ui::open_shortcuts(app, 0),
     };
+    let options = app.ui.dialog_mut(id).map(|d| crate::prefs_ui::dialog_options(&d.fields)).unwrap_or_default();
+    let plan = plan_with(app, options, &set);
+    let (tool_keys, unknown_tools) = plan_tools(&set);
     let f = &mut app.ui.dialog_mut(id).ok_or("the Keyboard Shortcuts dialog is gone")?.fields;
     let mut overrides: BTreeMap<String, String> = f.get("overrides").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    // A key the system takes first is left out, as when it is pressed here: OK would refuse it.
+    let mut reserved: Vec<String> = Vec::new();
     for (cmd, sc) in &plan.set {
-        let default = crate::shortcuts::default_shortcut(cmd).and_then(|d| photocraft_engine::prefs::normalize_shortcut(&d));
+        if prefs::reserved_shortcut(sc) {
+            reserved.push(format!("{cmd}: {sc}"));
+            continue;
+        }
+        let default = crate::shortcuts::default_shortcut(cmd);
+        let default = options.default_for(cmd, default.as_deref()).and_then(prefs::normalize_shortcut);
         if default.as_deref() == Some(sc.as_str()) {
             overrides.remove(cmd);
         } else {
@@ -73,21 +130,26 @@ pub fn import_text(app: &mut PhotocraftApp, file_name: &str, text: &str) -> Resu
     // A row's other keys are the command's further keys (#3665): Copy's F3 beside ⌘C.
     let mut alternates: BTreeMap<String, Vec<String>> = f.get("alternates").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     for (cmd, keys) in &plan.alternate_keys {
+        let keys: Vec<String> = keys.iter().filter(|k| !prefs::reserved_shortcut(k)).cloned().collect();
         let main = plan.set.get(cmd).map(String::as_str);
-        if photocraft_engine::prefs::Preferences::default().alternates(cmd, main) == *keys {
+        if prefs::Preferences::default().alternates(cmd, main) == keys {
             alternates.remove(cmd);
         } else {
-            alternates.insert(cmd.clone(), keys.clone());
+            alternates.insert(cmd.clone(), keys);
         }
     }
+    // The bindings are a set of their own, in use, under the file's set name (or its file name).
     let shown = std::path::Path::new(file_name).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file_name.to_string());
-    let n = (plan.set.len() + tool_keys.len()).to_string();
-    let mut message = crate::i18n::fmt(tl!("Imported {n} shortcuts from {file}. Click OK to keep them."), &[("n", &n), ("file", &shown)]);
-    if !plan.unknown.is_empty() || !unknown_tools.is_empty() {
-        let u = (plan.unknown.len() + unknown_tools.len()).to_string();
-        message.push(' ');
-        message.push_str(&crate::i18n::fmt(tl!("{n} commands are not in PhotoCraft."), &[("n", &u)]));
+    let mut sets: BTreeMap<String, ShortcutSet> = f.get("sets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let now = ShortcutSet::from_bindings(&overrides, &alternates);
+    let set_name = photocraft_engine::shortcut_sets::import_name(&sets, set.name.as_deref(), Some(&shown), &now);
+    if let Some(name) = &set_name {
+        sets.insert(name.clone(), now);
+        f.insert("sets".into(), json!(sets));
+        f.insert("activeSet".into(), json!(name));
+        f.insert("newSetName".into(), Value::Null);
     }
+    let message = report(&plan, tool_keys.len(), &unknown_tools, &shown, set_name.as_deref());
     f.insert("tab".into(), json!(0));
     f.insert("overrides".into(), json!(overrides));
     f.insert("alternates".into(), json!(alternates));
@@ -98,6 +160,7 @@ pub fn import_text(app: &mut PhotocraftApp, file_name: &str, text: &str) -> Resu
     Ok(json!({
         "dialog": id,
         "name": set.name,
+        "setName": set_name,
         "imported": plan.set.len(),
         "set": plan.set,
         "unknown": plan.unknown,
@@ -107,6 +170,7 @@ pub fn import_text(app: &mut PhotocraftApp, file_name: &str, text: &str) -> Resu
         "toolKeys": set.tool_keys,
         "tools": tool_keys,
         "unknownTools": unknown_tools,
+        "reserved": reserved,
         "windows": set.windows,
     }))
 }

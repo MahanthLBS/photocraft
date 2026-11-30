@@ -34,7 +34,7 @@ pub(crate) const MAPPED_RESOURCES: [u16; 19] = [
     1032, // grid and guides
     1045, // unicode alpha names
     1006, // pascal alpha names
-    1069, // layer selection ids
+    crate::layer_target::SELECTION_IDS,
     1072, // layer group(s) enabled id
     crate::channel_map::DISPLAY_INFO,
     crate::channel_map::DISPLAY_INFO_OLD,
@@ -1388,6 +1388,7 @@ fn finish_import(mut doc: Document, mut cx: Ctx<'_>, ctl: &photocraft_raster::In
     let (comps, applied, state, warnings) = crate::comps_map::decode_comps(raw_comps.as_deref().map(Vec::as_slice), &doc);
     (doc.layer_comps, doc.last_applied_comp, doc.last_document_state) = (comps, applied, state);
     cx.warnings.extend(warnings);
+    doc.metadata.saved_layers = crate::layer_target::import(cx.file, &doc);
     crate::slices_map::import(&mut doc);
     cx.warnings.extend(crate::text_styles_map::import(&mut doc));
     if ctl.cancelled() {

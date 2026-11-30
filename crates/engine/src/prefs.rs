@@ -528,8 +528,8 @@ pub use cmds::specs;
 #[cfg(test)]
 pub(crate) use files::write_files_atomically;
 pub use shortcuts::{
-    ALTERNATE_SHORTCUTS, BindKind, MAX_ALTERNATES, TEMPORARY_TOOLS, alternate_keys, bindable_items, conflicts, default_alternates, normalize_shortcut,
-    reserved_shortcut,
+    ALTERNATE_SHORTCUTS, BindKind, MAX_ALTERNATES, ShortcutOptions, TEMPORARY_TOOLS, alternate_keys, bindable_items, canonical_key, conflicts,
+    default_alternates, normalize_shortcut, reserved_shortcut, shortcut_error,
 };
 use store::read_lenient;
 pub use store::{InvalidPref, PREFS_VERSION, PrefsStore, read_section};
@@ -1357,6 +1357,8 @@ pub struct Preferences {
     pub shortcut_sets: BTreeMap<String, crate::shortcut_sets::ShortcutSet>,
     /// The saved set in use ("" for the defaults).
     pub shortcut_set: String,
+    /// Edit › Keyboard Shortcuts' options: the legacy undo and channel keys.
+    pub shortcut_options: ShortcutOptions,
     pub menus: MenuCustomization,
     pub toolbar: ToolbarCustomization,
     /// Edit › Check Spelling: words added to the dictionary ("Add").
@@ -1453,7 +1455,7 @@ impl Preferences {
         }
         let value = match (path.strip_prefix("shortcuts."), &value) {
             // Normalise shortcut spelling so conflicts compare equal.
-            (Some(_), Value::String(s)) if !s.is_empty() => Value::String(normalize_shortcut(s).ok_or_else(|| format!("`{s}` is not a valid shortcut"))?),
+            (Some(_), Value::String(s)) if !s.is_empty() => Value::String(normalize_shortcut(s).ok_or_else(|| shortcut_error(s))?),
             (Some(_), Value::Null) => {
                 // null = back to the default.
                 let id = &path["shortcuts.".len()..];
@@ -1508,12 +1510,13 @@ impl Preferences {
         Ok(())
     }
 
-    /// The shortcut in effect for a command: the user's override, else its default.
+    /// The shortcut in effect for a command: the user's override, else its default (the legacy
+    /// key when [`Preferences::shortcut_options`] asks for it).
     pub fn shortcut<'a>(&'a self, id: &str, default: Option<&'a str>) -> Option<&'a str> {
         match self.shortcuts.get(id) {
             Some(s) if s.is_empty() => None,
             Some(s) => Some(s.as_str()),
-            None => default,
+            None => self.shortcut_options.default_for(id, default),
         }
     }
 
@@ -1657,6 +1660,9 @@ impl Session {
         let presets = v.as_object_mut().and_then(|m| m.remove("presets"));
         let mut invalid = Vec::new();
         let mut prefs: Preferences = read_lenient(v, &[], &mut invalid);
+        // Keys an earlier version saved by name ("Cmd+Comma") are stored as symbols now; one no
+        // key press matches goes back to its default.
+        invalid.extend(shortcuts::migrate_stored(&mut prefs).into_iter().map(|(keys, value)| InvalidPref { keys, value: Value::String(value) }));
         // An Effect Cache the field no longer accepts (above the 32-bit cap, saved before the cap
         // or by a 64-bit build; a hand-edited 0) loads as the nearest value it does. Otherwise
         // Apply from another Preferences tab, which validates every value, would reject it.

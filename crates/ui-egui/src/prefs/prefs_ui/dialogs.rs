@@ -1,5 +1,6 @@
-use super::shortcuts::shortcut_items;
+use super::shortcuts::{dialog_options, shortcut_items_with};
 use super::{BTreeMap, DialogKind, Map, PhotocraftApp, RichText, SECTIONS, Tokens, Value, json, prefs};
+use photocraft_engine::shortcut_sets::ShortcutSet;
 
 // ------------------------------------------------------------------ menu routing
 
@@ -169,6 +170,9 @@ pub fn open_shortcuts(app: &mut PhotocraftApp, tab: u64) -> u64 {
         "alternates": p.alternate_shortcuts,
         "sets": p.shortcut_sets,
         "activeSet": p.shortcut_set,
+        "shortcutsFor": "all",
+        "legacyUndo": p.shortcut_options.legacy_undo,
+        "legacyChannels": p.shortcut_options.legacy_channels,
         "hidden": p.menus.hidden,
         "colors": p.menus.colors,
         "toolbarHidden": p.toolbar.hidden,
@@ -335,7 +339,12 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
             let alternates = f.get("alternates").cloned().unwrap_or(json!({}));
             let mut alt: BTreeMap<String, Vec<String>> =
                 serde_json::from_value(alternates).map_err(|e| format!("alternates must map command IDs to lists of shortcuts: {e}"))?;
-            let items = shortcut_items(app);
+            let options = dialog_options(f);
+            let items = shortcut_items_with(app, options);
+            let saved_unmodified = f.get("sets").and_then(|v| serde_json::from_value::<BTreeMap<String, ShortcutSet>>(v.clone()).ok()).is_some_and(|sets| {
+                let active = f.get("activeSet").and_then(Value::as_str).unwrap_or("");
+                sets.contains_key(active) && !photocraft_engine::shortcut_sets::differs(&sets, active, &ov, &alt)
+            });
             // Newly assigned shortcuts are checked first and take theirs from any holder, custom
             // overrides included; unchanged overrides only take theirs from defaults. A
             // command's further keys (#3665) take and lose keys the same way.
@@ -392,11 +401,30 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
             let hidden = f.get("hidden").cloned().unwrap_or(json!([]));
             let colors = f.get("colors").cloned().unwrap_or(json!({}));
             let toolbar = f.get("toolbarHidden").cloned().unwrap_or(json!([]));
-            let sets = f.get("sets").cloned().unwrap_or(json!({}));
+            let mut sets = f.get("sets").cloned().unwrap_or(json!({}));
             let active = f.get("activeSet").cloned().unwrap_or(json!(""));
+            // The set in use keeps holding these bindings when the keys just taken from their old
+            // owners are the only difference (a set made or imported here is not "modified" by OK).
+            if saved_unmodified
+                && let Some(name) = active.as_str()
+                && let Some(set) = sets.get_mut(name)
+                && let Ok(now) = serde_json::to_value(ShortcutSet::from_bindings(&ov, &alt))
+            {
+                *set = now;
+            }
             app.run(
                 "edit.keyboardShortcuts",
-                json!({"reset": true, "set": ov, "alternates": alt, "allowUnknown": true, "removeConflicts": false, "sets": sets, "activeSet": active}),
+                json!({
+                    "reset": true,
+                    "set": ov,
+                    "alternates": alt,
+                    "allowUnknown": true,
+                    "removeConflicts": false,
+                    "sets": sets,
+                    "activeSet": active,
+                    "legacyUndo": options.legacy_undo,
+                    "legacyChannels": options.legacy_channels,
+                }),
             )?;
             app.run("prefs.set", json!({"values": {"menus": {"hidden": hidden, "colors": colors}, "toolbar": {"hidden": toolbar}}}))
         }

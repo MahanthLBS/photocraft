@@ -56,6 +56,7 @@ mod png_steps;
 pub use gradient_bake::{Method as GradientMethod, bake as bake_gradient};
 mod duotone_map;
 mod kra;
+mod layer_target;
 pub mod linked;
 pub mod memory;
 mod multichannel_map;
@@ -437,6 +438,9 @@ pub struct ExportOptions {
     /// omit it; check the manifest's `full_composite` member ([`photocraft_format::read_full_composite`]
     /// reads it). Off by default.
     pub pcraft_full_composite: bool,
+    /// `.pcraft` and PSD/PSB: the layers selected now, which the file reopens on. `None` keeps the
+    /// ones the document has from its file ([`photocraft_doc::Metadata::saved_layers`]).
+    pub saved_layers: Option<photocraft_doc::SavedLayers>,
 }
 
 impl Default for ExportOptions {
@@ -455,6 +459,7 @@ impl Default for ExportOptions {
             pcraft_cache: None,
             read_linked_files: true,
             pcraft_full_composite: false,
+            saved_layers: None,
         }
     }
 }
@@ -1167,6 +1172,19 @@ pub(crate) fn with_span<R>(ctl: &photocraft_raster::Interrupt, lo: f32, hi: f32,
     f(&photocraft_raster::Interrupt::new(&cancelled, &progress))
 }
 
+/// `doc` with the layers it reopens on ([`ExportOptions::saved_layers`]), in `slot` when they are
+/// not the ones it has.
+fn with_saved_layers<'a>(doc: &'a Document, opts: &ExportOptions, slot: &'a mut Option<Document>) -> &'a Document {
+    match &opts.saved_layers {
+        Some(layers) if *layers != doc.metadata.saved_layers => {
+            let doc = slot.insert(doc.clone());
+            doc.metadata.saved_layers = layers.clone();
+            doc
+        }
+        _ => doc,
+    }
+}
+
 /// Where a .pcraft save's progress stands once its thumbnail, then its 1024 px composite preview,
 /// then its full-size composite when [`ExportOptions::pcraft_full_composite`] asks for one, are
 /// rendered (the bundle itself is written after them).
@@ -1187,6 +1205,7 @@ fn export_stages_with_renderer(
     renderer: Option<&mut dyn BandRenderer>,
 ) -> Result<EncodedExport, IoError> {
     let ext = extension(name_or_ext);
+    let mut selected = None;
     if ext == "pdn" {
         return Err(IoError::Unsupported("PDN is import-only; save as .pcraft to preserve all layers and blend modes".into()));
     }
@@ -1218,7 +1237,7 @@ fn export_stages_with_renderer(
         return Ok(res.into());
     }
     if ext == photocraft_format::EXTENSION {
-        let doc = named_for_file(doc, name_or_ext);
+        let doc = named_for_file(with_saved_layers(doc, opts, &mut selected), name_or_ext);
         let thumbnail = Some(photocraft_compose::thumbnail(doc.as_ref(), 256));
         ctl.check().map_err(|_| IoError::Cancelled)?;
         ctl.progress(PCRAFT_THUMBNAIL_DONE);
@@ -1240,6 +1259,7 @@ fn export_stages_with_renderer(
         return Ok(ExportResult { bytes, warnings: Vec::new() }.into());
     }
     if ext == "psd" || ext == "psb" {
+        let doc = with_saved_layers(doc, opts, &mut selected);
         let o = PsdExportOptions {
             force_psb: opts.force_psb || ext == "psb",
             maximize_compatibility: opts.psd_maximize_compatibility,
