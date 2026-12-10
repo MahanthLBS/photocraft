@@ -35,7 +35,7 @@ fn active(s: &Session) -> String {
 }
 
 fn selected(s: &Session) -> Vec<String> {
-    s.active().unwrap().selected_layers().into_iter().map(|id| name(s, id)).collect()
+    s.active().unwrap().selected_layers().iter().map(|id| name(s, *id)).collect()
 }
 
 fn dir(test: &str) -> std::path::PathBuf {

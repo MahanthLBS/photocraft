@@ -5,7 +5,7 @@ use egui::vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{RenderFormat, RenderRange, report};
+use super::{RenderFormat, RenderRange, kit, report};
 use crate::PhotocraftApp;
 
 /// The preferences key the last settings are kept under.
@@ -58,6 +58,11 @@ impl Default for RenderSettings {
 const COMPRESSIONS: [(&str, &str); 5] = [("none", "None"), ("rle", "RLE"), ("zips", "ZIP (1 line)"), ("zip", "ZIP (16 lines)"), ("piz", "PIZ")];
 
 impl RenderSettings {
+    /// The Alpha box as `file.export.renderVideo`'s `alpha`: the frames keep their transparency, or not.
+    fn alpha_param(&self) -> &'static str {
+        if self.alpha { "straight" } else { "none" }
+    }
+
     /// The params of `file.export.renderVideo`, without the folder.
     pub fn params(&self) -> Value {
         let mut p = Map::new();
@@ -79,12 +84,12 @@ impl RenderSettings {
         match self.format {
             RenderFormat::Png => {
                 p.insert("depth".into(), json!(self.png_depth));
-                p.insert("alpha".into(), json!(self.alpha));
+                p.insert("alpha".into(), json!(self.alpha_param()));
             }
             RenderFormat::Exr => {
                 p.insert("depth".into(), json!(self.exr_depth));
                 p.insert("exrCompression".into(), json!(self.exr_compression));
-                p.insert("alpha".into(), json!(self.alpha));
+                p.insert("alpha".into(), json!(self.alpha_param()));
             }
             RenderFormat::Jpg => {
                 p.insert("quality".into(), json!(self.quality.clamp(1, 100)));
@@ -133,7 +138,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ui.end_row();
             ui.label(tl!("Range"));
             ui.horizontal(|ui| {
-                crate::widgets::dropdown(ui, "timeline-render-settings-range", tl!("Range"), &mut s.range, &RenderRange::OPTIONS, 110.0);
+                kit::dropdown(ui, "timeline-render-settings-range", tl!("Range"), &mut s.range, &RenderRange::OPTIONS, 110.0);
                 if s.range == RenderRange::Custom {
                     let bounds = timeline.as_ref().map_or((0, 0), |t| (t.number(0), t.number(t.duration.saturating_sub(1))));
                     ui.add(egui::DragValue::new(&mut s.from).range(bounds.0..=bounds.1).speed(0.25));
@@ -146,7 +151,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             });
             ui.end_row();
             ui.label(tl!("Format"));
-            crate::widgets::dropdown(ui, "timeline-render-settings-format", tl!("Format"), &mut s.format, &RenderFormat::OPTIONS, 110.0);
+            kit::dropdown(ui, "timeline-render-settings-format", tl!("Format"), &mut s.format, &RenderFormat::OPTIONS, 110.0);
             ui.end_row();
             match s.format {
                 RenderFormat::Png => {
@@ -166,7 +171,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     ui.end_row();
                     ui.label(tl!("Compression"));
                     let mut c = COMPRESSIONS.iter().find(|(id, _)| *id == s.exr_compression).map_or("zip", |(id, _)| *id);
-                    if crate::widgets::dropdown(ui, "timeline-render-settings-exr", tl!("Compression"), &mut c, &COMPRESSIONS, 140.0) {
+                    if kit::dropdown(ui, "timeline-render-settings-exr", tl!("Compression"), &mut c, &COMPRESSIONS, 140.0) {
                         s.exr_compression = c.into();
                     }
                     ui.end_row();
@@ -197,8 +202,8 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.weak(format!("{head}{first:0digits$}.{}", s.format.ext()));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ok = crate::widgets::primary_button(ui, tl!("Render…"), 90.0).clicked();
-            cancel |= crate::widgets::secondary_button(ui, tl!("Cancel"), 80.0).clicked();
+            ok = kit::button(ui, tl!("Render…"));
+            cancel |= kit::button(ui, tl!("Cancel"));
         });
     });
     app.ui.timeline.render_format = s.format;

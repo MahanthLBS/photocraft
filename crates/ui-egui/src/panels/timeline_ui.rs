@@ -3,14 +3,18 @@
 //! playhead to click or drag, zoom and scroll; the work area's brackets; transport (first,
 //! previous, play/pause, next, last, loop); one track per video layer, with a tick on each painted
 //! frame; a panel menu; and, with Enable Timeline Shortcut Keys, Space, the arrows, Home and End.
-//! Docked full width along the bottom of the window by default, or floating.
+//! A panel of the dock like any other: below the canvas by default, dragged anywhere else.
 //!
 //! Every action runs an engine `timeline.*` (or layer) command, so the control channel drives the
 //! timeline the same way. Render Video… runs File › Export › Render Video… in the range and format
 //! chosen next to it.
 
-use egui::{Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use photocraft_doc::{DocId, LayerId, Timeline};
+use craft::behavior::IconId;
+use craft::timeline::ui::{TransportBar, TransportButton};
+use craft::ui::contract::ShowContainer as _;
+use craft::ui::layout_components::Row;
+use egui::{Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, pos2, vec2};
+use photocraft_doc::{DocId, Timeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +22,7 @@ use crate::PhotocraftApp;
 use crate::theme::Tokens;
 
 mod clips;
+mod kit;
 pub mod onion;
 pub mod render_ui;
 
@@ -149,26 +154,6 @@ pub const GO_TO_FRAME: &str = "timeline.goToFrame";
 /// Onion Skin on and off.
 pub const ONION_SKIN: &str = "timeline.toggleOnionSkin";
 
-/// The commands Edit › Keyboard Shortcuts lists under Timeline. None has a key of its own: any can
-/// be bound there, and Enable Timeline Shortcut Keys gives the panel Photoshop's keys
-/// ([`TIMELINE_KEYS`]).
-pub const SHORTCUT_COMMANDS: [(&str, &str); 14] = [
-    (PLAY_PAUSE, "Play/Pause"),
-    (GO_TO_FRAME, "Go to Frame…"),
-    (ONION_SKIN, "Onion Skin"),
-    ("layer.videoLayers.splitAtPlayhead", "Split at Playhead"),
-    ("timeline.previousFrame", "Previous Frame"),
-    ("timeline.nextFrame", "Next Frame"),
-    ("timeline.back10Frames", "Back 10 Frames"),
-    ("timeline.forward10Frames", "Forward 10 Frames"),
-    ("timeline.firstFrame", "First Frame"),
-    ("timeline.lastFrame", "Last Frame"),
-    ("timeline.setWorkAreaStart", "Set Start of Work Area"),
-    ("timeline.setWorkAreaEnd", "Set End of Work Area"),
-    ("timeline.resetWorkArea", "Reset Work Area"),
-    ("timeline.toggleLoop", "Loop Playback"),
-];
-
 /// The keys Enable Timeline Shortcut Keys gives the timeline, as in Photoshop. ⇧ first:
 /// `consume_key` ignores an extra ⇧. A tap of Space plays and pauses ([`space`]).
 const TIMELINE_KEYS: [(egui::Modifiers, egui::Key, &str); 6] = [
@@ -186,8 +171,6 @@ const RULER_H: f32 = 22.0;
 const WORK_H: f32 = 10.0;
 const ROW_H: f32 = 34.0;
 const FOOTER_H: f32 = 28.0;
-/// Width of the floating panel.
-const FLOAT_W: f32 = 780.0;
 /// Most points a frame gets zoomed in.
 const MAX_ZOOM: f32 = 96.0;
 /// A video layer's clip.
@@ -234,7 +217,6 @@ pub struct Track {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineUi {
-    pub open: bool,
     /// Playing back (the playhead follows the clock at the frame rate).
     #[serde(default)]
     pub playing: bool,
@@ -252,9 +234,6 @@ pub struct TimelineUi {
     /// The frames Render Video writes, likewise.
     #[serde(default)]
     pub render_range: RenderRange,
-    /// Docked full width along the bottom of the window (the default), else a floating panel.
-    #[serde(default = "on")]
-    pub docked: bool,
     /// Panel menu › Enable Timeline Shortcut Keys: Space, ← / →, ⇧← / ⇧→, Home and End drive the
     /// timeline while the panel is open ([`TIMELINE_KEYS`]). On by default, as in Photoshop.
     #[serde(default = "on")]
@@ -302,13 +281,11 @@ fn on() -> bool {
 impl Default for TimelineUi {
     fn default() -> Self {
         TimelineUi {
-            open: false,
             playing: false,
             play_anchor: None,
             play_frame: None,
             render_format: RenderFormat::default(),
             render_range: RenderRange::default(),
-            docked: true,
             shortcut_keys: true,
             zoom: None,
             scroll: 0.0,
@@ -326,31 +303,38 @@ impl Default for TimelineUi {
     }
 }
 
-/// Menu checkmark for Window › Timeline.
+impl TimelineUi {
+    /// Whether playback runs.
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+}
+
+/// Whether the panel is in the workspace.
+pub fn is_open(app: &PhotocraftApp) -> bool {
+    crate::panel_docking::is_shown(app, "timeline")
+}
+
+/// Puts the panel in the workspace, at its place, in front of its group.
+pub fn show(app: &mut PhotocraftApp) {
+    let _ = crate::panel_docking::show_panel(app, "timeline", Some(true));
+}
+
+/// Menu checkmark for Window › Timeline's own commands.
 pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     match id {
-        "window.panel.timeline" => Some(app.ui.timeline.open),
         ONION_SKIN => Some(app.ui.timeline.onion.on),
         _ => None,
     }
 }
 
-/// Ids this module owns (for parity / enablement).
-pub fn handles(id: &str) -> bool {
-    matches!(id, "window.panel.timeline" | PLAY_PAUSE | GO_TO_FRAME | ONION_SKIN)
-}
-
-/// Toggle the Timeline panel; Play/Pause, Go to Frame…, Onion Skin and Render Video…'s settings.
+/// Play/Pause, Go to Frame…, Onion Skin and Render Video…'s settings.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
-        "window.panel.timeline" => {
-            app.ui.timeline.open = !app.ui.timeline.open;
-            Some(Ok(json!({ "open": app.ui.timeline.open })))
-        }
         PLAY_PAUSE => Some(play_pause(app)),
         GO_TO_FRAME => Some(match app.session.active() {
             Some(d) if d.doc.timeline.is_some() => {
-                app.ui.timeline.open = true;
+                show(app);
                 app.ui.timeline.playing = false;
                 app.ui.timeline.focus_frame = true;
                 Ok(json!({ "open": true }))
@@ -367,19 +351,25 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     }
 }
 
-/// The panel's playback state with the engine's timeline: `{playing, open, docked, shortcutKeys,
-/// renderFormat, renderRange, timeline}` (`timeline` is null without a document timeline).
+/// The panel's playback state with the engine's timeline: `{playing, open, shortcutKeys, renderFormat,
+/// renderRange, timeline}` (`timeline` is null without a document timeline).
 pub fn state(app: &PhotocraftApp) -> Value {
     let timeline = app.session.active().map_or(Value::Null, |d| photocraft_engine::timeline_json(&d.doc, false));
     json!({
         "playing": app.ui.timeline.playing,
-        "open": app.ui.timeline.open,
-        "docked": app.ui.timeline.docked,
+        "open": is_open(app),
         "shortcutKeys": app.ui.timeline.shortcut_keys,
         "renderFormat": app.ui.timeline.render_format,
         "renderRange": app.ui.timeline.render_range,
         "timeline": timeline,
     })
+}
+
+/// The panel's part of `ui.inspect`: its settings, with `open` and `playing`.
+pub fn describe(app: &PhotocraftApp) -> Value {
+    let mut v = serde_json::to_value(&app.ui.timeline).unwrap_or_default();
+    v["open"] = json!(is_open(app));
+    v
 }
 
 /// Adds the panel's `playing` to an engine reply's `timeline` (`timeline.info` and the other
@@ -403,7 +393,7 @@ pub fn play(app: &mut PhotocraftApp) -> Result<Value, String> {
     if !t.loop_playback && t.current + 1 >= work.end {
         app.run("timeline.setFrame", json!({ "frame": work.start }))?;
     }
-    app.ui.timeline.open = true;
+    show(app);
     app.ui.timeline.playing = true;
     app.ui.timeline.play_anchor = None;
     Ok(state(app))
@@ -420,7 +410,7 @@ pub fn play_pause(app: &mut PhotocraftApp) -> Result<Value, String> {
 
 /// The control method `timeline.stop {rewind?}`: pauses at the current frame; `rewind: true`
 /// also goes back to the first frame.
-pub fn stop(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String> {
+pub fn stop_at(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String> {
     let rewind = match p.get("rewind") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -431,6 +421,11 @@ pub fn stop(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String> {
         app.run("timeline.setFrame", json!({ "frame": 0 }))?;
     }
     Ok(state(app))
+}
+
+/// Stops playback at the frame it shows: the panel left the workspace.
+pub(crate) fn stop(app: &mut PhotocraftApp) {
+    app.ui.timeline.playing = false;
 }
 
 /// The frame playback shows at `now`, and whether playback goes on: counted at the timeline's
@@ -472,13 +467,23 @@ fn playback_frame(ui: &mut TimelineUi, t: &Timeline, now: f64) -> (usize, bool) 
 pub const PINNED: &str = "a stroke is being drawn on this frame; finish it first";
 
 /// Keeps the playhead on its frame while a gesture that edits its pixels is under way, so the edit
-/// lands where it started whatever asks for another frame. Run after every canvas event, each
-/// frame and before each control request: a gesture can also end by Esc or a tool switch.
+/// lands where it started whatever asks for another frame. Run each pass, when a press starts and
+/// before each control request: a gesture can also end by Esc or a tool switch.
 pub fn pin_playhead(app: &mut PhotocraftApp) {
     use crate::state::Tool;
     let edits = |t: Tool| t.is_brushlike() || matches!(t, Tool::Gradient | Tool::Patch | Tool::ContentAwareMove | Tool::Move);
-    let busy = app.live_stroke.is_some() || app.drag.as_ref().is_some_and(|d| edits(d.tool));
+    let drawing = |idx: usize| {
+        let canvas = crate::canvas::document_display::CanvasHost::primary(app, idx).canvas_id();
+        edits(app.ui.tool) && craft::ui::canvas::ToolHost::in_gesture(app.ctx(), canvas)
+    };
+    let busy = app.live_stroke.is_some() || app.session.active_index().is_some_and(drawing);
     app.session.playhead_pinned = busy.then_some(PINNED);
+}
+
+/// [`pin_playhead`] when a gesture ends by its release or a cancel: the canvas host still reports
+/// the gesture until the tool returns, so only a stroke still being drawn keeps the pin.
+pub fn unpin_playhead(app: &mut PhotocraftApp) {
+    app.session.playhead_pinned = app.live_stroke.is_some().then_some(PINNED);
 }
 
 /// Playback: the playhead follows the clock at the frame rate ([`playback_frame`]).
@@ -690,8 +695,8 @@ fn tracks(app: &mut PhotocraftApp, ctx: &egui::Context) -> Vec<Track> {
 struct View {
     have_doc: bool,
     timeline: Option<Timeline>,
-    /// Each track with its thumbnail, and whether its layer is the active one.
-    tracks: Vec<(Track, Option<egui::TextureId>, bool)>,
+    /// Each track, and whether its layer is the active one.
+    tracks: Vec<(Track, bool)>,
     playing: bool,
     state: TimelineUi,
 }
@@ -701,11 +706,10 @@ impl View {
         let tracks = tracks(app, ctx);
         let doc = app.session.active().map(|d| (d.doc.clone(), d.active_layer));
         let mut rows = Vec::new();
-        if let Some((doc, active)) = &doc {
+        if let Some((_, active)) = &doc {
             for track in tracks {
-                let thumb = doc.layer(LayerId(track.layer)).map(|l| app.layer_thumb(ctx, doc, l).0);
                 let is_active = active.is_some_and(|a| a.0 == track.layer);
-                rows.push((track, thumb, is_active));
+                rows.push((track, is_active));
             }
         }
         View {
@@ -737,8 +741,6 @@ struct Out {
     render: bool,
     render_format: Option<RenderFormat>,
     render_range: Option<RenderRange>,
-    close: bool,
-    docked: Option<bool>,
     shortcut_keys: Option<bool>,
     open_settings: bool,
     focus_frame: Option<bool>,
@@ -766,9 +768,6 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     if let Some(s) = out.scroll {
         ui.scroll = s;
     }
-    if let Some(d) = out.docked {
-        ui.docked = d;
-    }
     if let Some(k) = out.shortcut_keys {
         ui.shortcut_keys = k;
     }
@@ -786,10 +785,6 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     }
     if let Some(a) = out.all_layers {
         ui.all_layers = a;
-    }
-    if out.close {
-        ui.open = false;
-        ui.playing = false;
     }
     if out.pause {
         ui.playing = false;
@@ -824,42 +819,27 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: Out) {
     }
 }
 
-/// The floating panel, Timeline Settings…, Render Video…'s settings and playback. Call every frame.
-pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
+/// Playback, the panel's keys, Timeline Settings… and Render Video…'s settings. Run once per pass,
+/// before the window's own UI: the keys go ahead of the canvas tools, and playback goes on whatever
+/// panel is in front.
+pub fn each_pass(app: &mut PhotocraftApp, ctx: &egui::Context) {
     pin_playhead(app);
+    // Dialogs and text fields keep their keys.
+    if app.framework.dialogs.open_dialogs().is_empty() {
+        keys(app, ctx);
+    }
     render_ui::window(app, ctx);
     onion::stopped(app);
-    if !app.ui.timeline.open {
-        return;
-    }
-    if !app.ui.timeline.docked {
-        let view = View::of(app, ctx);
-        let mut out = Out::default();
-        crate::analysis_ui::panel_window(app, ctx, "timeline", tl!("Timeline"), vec2(0.0, 520.0), FLOAT_W, |ui| body(ui, &view, &mut out, true));
-        apply(app, ctx, out);
-    }
     settings_window(app, ctx);
     tick(app, ctx);
 }
 
-/// The docked panel: full width along the bottom of the window, above the status bar, sized with
-/// its top edge. Call before the side panels and the canvas take their room.
-pub fn dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    if !app.ui.timeline.open || !app.ui.timeline.docked {
-        return;
-    }
+/// The `timeline` panel's body.
+pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let view = View::of(app, &ctx);
     let mut out = Out::default();
-    let t = Tokens::get(&ctx);
-    let rows = view.tracks.len().clamp(1, 4) as f32;
-    let height = 36.0 + RULER_H + WORK_H + rows * ROW_H + FOOTER_H + 40.0;
-    egui::Panel::bottom("timeline-dock")
-        .resizable(true)
-        .default_size(height)
-        .size_range(150.0..=640.0)
-        .frame(egui::Frame::NONE.fill(t.dock).inner_margin(egui::Margin::symmetric(8, 4)))
-        .show(ui, |ui| body(ui, &view, &mut out, false));
+    contents(ui, &view, &mut out);
     apply(app, &ctx, out);
 }
 
@@ -879,8 +859,8 @@ fn settings_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.weak(tl!("The number the first frame shows: 1001 for most plates."));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ok = crate::widgets::primary_button(ui, tl!("OK"), 80.0).clicked();
-            cancel = crate::widgets::secondary_button(ui, tl!("Cancel"), 80.0).clicked();
+            ok = kit::button(ui, tl!("OK"));
+            cancel = kit::button(ui, tl!("Cancel"));
         });
     });
     if ok {
@@ -1005,13 +985,8 @@ fn fps_text(fps: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
+fn contents(ui: &mut egui::Ui, v: &View, out: &mut Out) {
     let t = Tokens::get(ui.ctx());
-    if !floating {
-        // A docked panel keeps the size its contents take: fill it exactly, so it neither grows
-        // nor shrinks from one frame to the next (the tracks take what the rest leaves).
-        ui.set_min_height(ui.available_height());
-    }
     transport_row(ui, v, out, &t);
     ui.add_space(2.0);
     if !v.have_doc {
@@ -1022,11 +997,11 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
     let Some(tl) = &v.timeline else {
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
-            if crate::widgets::primary_button(ui, tl!("Create Video Timeline"), 200.0).clicked() {
+            if kit::button(ui, tl!("Create Video Timeline")) {
                 out.run.push(("timeline.create", json!({})));
             }
             ui.add_space(4.0);
-            let hint = if v.tracks.iter().any(|(t, ..)| t.video) { tl!("As long and as fast as the video layers") } else { tl!("30 frames @ 30 fps") };
+            let hint = if v.tracks.iter().any(|(t, _)| t.video) { tl!("As long and as fast as the video layers") } else { tl!("30 frames @ 30 fps") };
             ui.weak(hint);
         });
         return;
@@ -1044,14 +1019,9 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
     }
     let ruler = ruler(ui, v, &geo, tl, out, &t, full);
     work_bar(ui, &geo, tl, out, &t, full);
-    let rows = if floating {
-        v.tracks.len().clamp(1, 4) as f32 * ROW_H
-    } else {
-        // The footer and the spacing around it, with room to spare: taking more than the panel
-        // has would grow it every frame.
-        let footer = FOOTER_H + 3.0 + 2.0 * ui.spacing().item_spacing.y + 12.0;
-        (ui.available_height() - footer).max(ROW_H)
-    };
+    // The footer and the spacing around it, with room to spare.
+    let footer_h = FOOTER_H + 3.0 + 2.0 * ui.spacing().item_spacing.y + 12.0;
+    let rows = (ui.available_height() - footer_h).max(ROW_H);
     let lanes = track_rows(ui, v, &geo, tl, out, &t, full, rows);
     overlays(ui, &geo, tl, ruler.top(), lanes.bottom());
     wheel(ui, &geo, out, Rect::from_min_max(ruler.min, lanes.max), ruler);
@@ -1059,49 +1029,49 @@ fn body(ui: &mut egui::Ui, v: &View, out: &mut Out, floating: bool) {
 }
 
 fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
+    let tl = v.timeline.as_ref();
     ui.horizontal(|ui| {
         ui.set_min_height(26.0);
-        // Not selectable: a drag on the title moves the floating panel.
-        ui.add(egui::Label::new(RichText::new(tl!("Timeline")).strong().color(t.text)).selectable(false));
-        ui.add_space(6.0);
-        let tl = v.timeline.as_ref();
         ui.add_enabled_ui(tl.is_some(), |ui| {
-            if crate::icons::button(ui, "chevrons-left", 22.0, false, tl!("First Frame")).clicked() {
-                out.step("timeline.firstFrame");
-            }
-            if crate::icons::button(ui, "chevron-left", 22.0, false, tl!("Previous Frame")).clicked() {
-                out.step("timeline.previousFrame");
-            }
-            let (icon, tip) = if v.playing { ("pause", tl!("Pause")) } else { ("play", tl!("Play")) };
-            if crate::icons::button(ui, icon, 24.0, v.playing, tip).clicked() {
-                out.toggle_play = true;
-            }
-            if crate::icons::button(ui, "chevron-right", 22.0, false, tl!("Next Frame")).clicked() {
-                out.step("timeline.nextFrame");
-            }
-            if crate::icons::button(ui, "chevrons-right", 22.0, false, tl!("Last Frame")).clicked() {
-                out.step("timeline.lastFrame");
+            let buttons = [
+                TransportButton::custom("first", IconId::new("chevrons_left"), tl!("First Frame")),
+                TransportButton::StepBack,
+                TransportButton::PlayStop,
+                TransportButton::StepForward,
+                TransportButton::custom("last", IconId::new("chevrons_right"), tl!("Last Frame")),
+            ];
+            // A tool bar fills the row it is given: in a row of its own it takes only its buttons' width,
+            // so what follows stays in the panel.
+            let mut pressed = None;
+            Row::new().show(ui, |ui, _| {
+                pressed = TransportBar::new(tl!("Transport"), &buttons).playing(v.playing).editable(false).show(ui).pressed;
+            });
+            match pressed {
+                Some(TransportButton::PlayStop) => out.toggle_play = true,
+                Some(TransportButton::StepBack) => out.step("timeline.previousFrame"),
+                Some(TransportButton::StepForward) => out.step("timeline.nextFrame"),
+                Some(TransportButton::Custom { id, .. }) => out.step(if id == "first" { "timeline.firstFrame" } else { "timeline.lastFrame" }),
+                _ => {}
             }
             let looping = tl.is_some_and(|t| t.loop_playback);
-            if crate::icons::button(ui, "rotate-cw", 22.0, looping, tl!("Loop Playback")).clicked() {
+            if kit::icon(ui, "refresh", looping, tl!("Loop Playback")) {
                 out.run.push(("timeline.toggleLoop", json!({})));
             }
             let mut onion = v.state.onion;
-            if crate::icons::button(ui, "layers", 22.0, onion.on, tl!("Onion Skin")).clicked() {
+            if kit::icon(ui, "layers", onion.on, tl!("Onion Skin")) {
                 onion.on = !onion.on;
                 out.onion = Some(onion);
             }
-            let here = tl.map_or(0, |t| i64::try_from(t.current).unwrap_or(0));
-            let split = v.tracks.iter().find(|(t, _, active)| *active && t.video && here > t.span.0 && here < t.span.1);
-            let split_button = ui.add_enabled_ui(split.is_some(), |ui| crate::icons::button(ui, "scissors", 22.0, false, tl!("Split at Playhead"))).inner;
-            if split_button.clicked()
-                && let Some((track, ..)) = split
-            {
-                out.pause = true;
-                out.run.push(("layer.videoLayers.splitAtPlayhead", json!({ "layer": track.layer })));
-            }
         });
-        if v.have_doc && crate::icons::button(ui, "plus", 22.0, false, tl!("Add Footage…")).clicked() {
+        let here = tl.map_or(0, |t| i64::try_from(t.current).unwrap_or(0));
+        let split = v.tracks.iter().find(|(t, active)| *active && t.video && here > t.span.0 && here < t.span.1);
+        if let Some((track, _)) = split
+            && kit::button(ui, tl!("Split at Playhead"))
+        {
+            out.pause = true;
+            out.run.push(("layer.videoLayers.splitAtPlayhead", json!({ "layer": track.layer })));
+        }
+        if v.have_doc && kit::icon(ui, "plus", false, tl!("Add Footage…")) {
             out.pause = true;
             out.invoke.push(("layer.videoLayers.newVideoLayerFromFile", json!({})));
         }
@@ -1136,12 +1106,8 @@ fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
             ui.label(RichText::new(format!("{:.2}s", tl.time())).color(t.text_dim).monospace());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::icons::button(ui, "x", 20.0, false, tl!("Close")).clicked() {
-                out.close = true;
-            }
-            let menu = crate::widgets::panel_menu_button(ui);
+            let menu = menu_button(ui, t);
             egui::Popup::menu(&menu).show(|ui| {
-                crate::widgets::style_spectrum_popup_menu(ui);
                 ui.set_min_width(230.0);
                 panel_menu(ui, v, out);
             });
@@ -1155,7 +1121,24 @@ fn transport_row(ui: &mut egui::Ui, v: &View, out: &mut Out, t: &Tokens) {
     });
 }
 
-/// The panel menu (≡).
+/// The button that opens the panel menu: three lines drawn in the theme's text colour, so no
+/// font has to carry a glyph for them, and a plain egui widget, so its menu toggles with it.
+fn menu_button(ui: &mut egui::Ui, t: &Tokens) -> egui::Response {
+    let (rect, menu) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    if menu.hovered() {
+        ui.painter().rect_filled(rect, 3.0, ui.style().interact(&menu).weak_bg_fill);
+    }
+    let c = rect.center();
+    for k in 0..3 {
+        let y = c.y - 3.5 + k as f32 * 3.5;
+        ui.painter().line_segment([pos2(c.x - 5.0, y), pos2(c.x + 5.0, y)], Stroke::new(1.0, t.text));
+    }
+    let menu = menu.on_hover_text(tl!("Timeline menu"));
+    menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Timeline menu")));
+    menu
+}
+
+/// The panel menu.
 fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
     let tl = v.timeline.as_ref();
     let has = tl.is_some();
@@ -1257,19 +1240,9 @@ fn panel_menu(ui: &mut egui::Ui, v: &View, out: &mut Out) {
         out.render = true;
         ui.close();
     }
-    let dock_label = if v.state.docked { tl!("Float Panel") } else { tl!("Dock at Bottom") };
-    if ui.button(dock_label).clicked() {
-        out.docked = Some(!v.state.docked);
-        ui.close();
-    }
     if ui.add_enabled(has, egui::Button::new(tl!("Delete Timeline"))).clicked() {
         out.pause = true;
         out.invoke.push(("timeline.delete", json!({})));
-        ui.close();
-    }
-    ui.separator();
-    if ui.button(tl!("Close")).clicked() {
-        out.close = true;
         ui.close();
     }
 }
@@ -1318,7 +1291,6 @@ fn ruler(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut Out, t
         }
     }
     r.context_menu(|ui| {
-        crate::widgets::style_spectrum_popup_menu(ui);
         ui.set_min_width(230.0);
         panel_menu(ui, v, out);
     });
@@ -1396,8 +1368,8 @@ fn track_rows(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut O
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         egui::ScrollArea::vertical().id_salt("timeline-tracks").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (track, thumb, active) in &v.tracks {
-                track_row(ui, track, *thumb, *active, geo, tl, out, t);
+            for (track, active) in &v.tracks {
+                track_row(ui, track, *active, geo, tl, out, t);
             }
         });
     });
@@ -1405,7 +1377,7 @@ fn track_rows(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut O
 }
 
 #[allow(clippy::too_many_arguments)]
-fn track_row(ui: &mut egui::Ui, track: &Track, thumb: Option<egui::TextureId>, active: bool, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Tokens) {
+fn track_row(ui: &mut egui::Ui, track: &Track, active: bool, geo: &Geo, tl: &Timeline, out: &mut Out, t: &Tokens) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let head = Rect::from_min_max(row.min, pos2(geo.left - 4.0, row.max.y));
     let id = ui.scope_id().with(("timeline-track", track.layer));
@@ -1416,20 +1388,15 @@ fn track_row(ui: &mut egui::Ui, track: &Track, thumb: Option<egui::TextureId>, a
     ui.painter_at(row).line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, t.separator));
     // Eye.
     let eye = Rect::from_center_size(pos2(head.left() + 13.0, row.center().y), vec2(20.0, 20.0));
-    crate::icons::paint(ui, eye, if track.visible { "eye" } else { "eye-off" }, 14.0, if track.visible { t.icon } else { t.text_faint });
+    kit::eye(&painter, eye, track.visible, if track.visible { t.icon } else { t.text_faint });
     let eye_tip = if track.visible { tl!("Hide Layer") } else { tl!("Show Layer") };
     let eye_r = ui.interact(eye, id.with("eye"), Sense::click()).on_hover_text(eye_tip);
     eye_r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{eye_tip}: {}", track.name)));
     if eye_r.clicked() {
         out.run.push(("layer.setProps", json!({ "layer": track.layer, "visible": !track.visible })));
     }
-    // Thumbnail and name; a click selects the layer.
-    let th = Rect::from_min_size(pos2(eye.right() + 3.0, row.center().y - 13.0), vec2(26.0, 26.0));
-    if let Some(tex) = thumb {
-        painter.image(tex, th, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    }
-    painter.rect_stroke(th, 2.0, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
-    painter.text(pos2(th.right() + 6.0, row.center().y), Align2::LEFT_CENTER, &track.name, FontId::proportional(12.0), if active { t.text } else { t.text_dim });
+    // Name; a click selects the layer.
+    painter.text(pos2(eye.right() + 8.0, row.center().y), Align2::LEFT_CENTER, &track.name, FontId::proportional(12.0), if active { t.text } else { t.text_dim });
     let name = ui.interact(Rect::from_min_max(pos2(eye.right(), row.top()), head.max), id.with("head"), Sense::click()).on_hover_text(track.name.as_str());
     name.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, track.name.clone()));
     if name.clicked() {
@@ -1488,7 +1455,7 @@ fn footer(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut Out) 
     ui.horizontal(|ui| {
         ui.set_min_height(FOOTER_H - 4.0);
         let anchor = geo.zoom_anchor(tl.current);
-        if crate::icons::button(ui, "minus", 20.0, false, tl!("Zoom Out")).clicked() {
+        if kit::icon(ui, "minus", false, tl!("Zoom Out")) {
             let (z, s) = geo.zoomed(geo.ppf / 1.5, anchor);
             (out.zoom, out.scroll) = (Some(z), Some(s));
         }
@@ -1498,11 +1465,11 @@ fn footer(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut Out) 
             let (z, s) = geo.zoomed(level.exp(), anchor);
             (out.zoom, out.scroll) = (Some(z), Some(s));
         }
-        if crate::icons::button(ui, "plus", 20.0, false, tl!("Zoom In")).clicked() {
+        if kit::icon(ui, "plus", false, tl!("Zoom In")) {
             let (z, s) = geo.zoomed(geo.ppf * 1.5, anchor);
             (out.zoom, out.scroll) = (Some(z), Some(s));
         }
-        if crate::widgets::secondary_button(ui, tl!("Fit"), 0.0).on_hover_text(tl!("Show every frame")).clicked() {
+        if kit::button(ui, tl!("Fit")) {
             out.zoom = Some(None);
             out.scroll = Some(0.0);
         }
@@ -1515,17 +1482,17 @@ fn footer(ui: &mut egui::Ui, v: &View, geo: &Geo, tl: &Timeline, out: &mut Out) 
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::widgets::primary_button(ui, tl!("Render Video…"), 120.0).clicked() {
+            if kit::button(ui, tl!("Render Video…")) {
                 out.pause = true;
                 out.render = true;
             }
             let mut format = v.state.render_format;
-            crate::widgets::dropdown(ui, "timeline-render-format", tl!("Format"), &mut format, &RenderFormat::OPTIONS, 96.0);
+            kit::dropdown(ui, "timeline-render-format", tl!("Format"), &mut format, &RenderFormat::OPTIONS, 96.0);
             if format != v.state.render_format {
                 out.render_format = Some(format);
             }
             let mut range = v.state.render_range;
-            crate::widgets::dropdown(ui, "timeline-render-range", tl!("Range"), &mut range, &RenderRange::OPTIONS, 110.0);
+            kit::dropdown(ui, "timeline-render-range", tl!("Range"), &mut range, &RenderRange::OPTIONS, 110.0);
             if range != v.state.render_range {
                 out.render_range = Some(range);
             }

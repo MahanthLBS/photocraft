@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 
 use photocraft_doc::{Document, LayerId, SavedLayers};
-use photocraft_psd::resources::ids;
-use photocraft_psd::{LayerRecord, PsdFile, resources::ImageResource};
+use craft_psd::resources::ids;
+use craft_psd::{LayerRecord, PsdFile, resources::ImageResource};
 
 /// Resource 1069, layer selection ids.
 pub(crate) const SELECTION_IDS: u16 = 1069;
@@ -72,7 +72,7 @@ mod tests {
         let fmt = doc.pixel_format();
         let inside = vec![Layer::raster("lower", fmt), Layer::raster("upper", fmt)];
         let group = Layer::group("group", inside);
-        doc.layers = vec![Layer::raster("back", fmt), group, Layer::raster("top", fmt)];
+        doc.layers = vec![Layer::raster("back", fmt), group, Layer::raster("top", fmt)].into();
         doc
     }
 

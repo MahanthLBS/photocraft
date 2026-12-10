@@ -108,7 +108,7 @@ fn with_ghosts(doc: &Document, layer: LayerId, o: &OnionSkin) -> Option<Document
     let path = doc.path_of(layer)?;
     let (&at, parent) = path.split_last()?;
     let mut out = doc.clone();
-    let siblings = if parent.is_empty() { &mut out.layers } else { out.layer_at_mut(parent)?.children_mut()? };
+    let siblings: &mut Vec<Layer> = if parent.is_empty() { &mut out.layers } else { out.layer_at_mut(parent)?.children_mut()? };
     siblings.splice(at + 1..at + 1, ghosts);
     Some(out)
 }

@@ -12,8 +12,10 @@ use std::collections::VecDeque;
 
 use serde_json::{Value, json};
 
+use craft::menu::Row;
+
 use crate::PhotocraftApp;
-use crate::menus::{MenuItem, TOP_MENUS};
+use crate::menus::TOP_MENUS;
 
 /// Menu ids of the host menu's items: `host.menu.<item id>`.
 pub const PREFIX: &str = "host.menu.";
@@ -121,16 +123,14 @@ pub fn owns(id: &str) -> bool {
 }
 
 /// Appends the host menu's rows; the menu bar shows them under the host menu's title.
-pub fn insert_menu_items(app: &PhotocraftApp, items: &mut Vec<MenuItem>) {
+pub fn rows(app: &PhotocraftApp, rows: &mut Vec<Row>) {
     let Some(menu) = app.services.host_menu.as_ref() else { return };
-    let path = vec![menu.title.clone()];
+    let path = [menu.title.as_str()];
     for item in &menu.items {
-        let (id, label) = match item {
-            HostMenuItem::Item { id, label } => (format!("{PREFIX}{id}"), label.clone()),
-            HostMenuItem::Separator => ("---".to_string(), "---".to_string()),
-        };
-        let enabled = id != "---";
-        items.push(MenuItem { id, label, path: path.clone(), shortcut: None, enabled, checked: None, color: None });
+        rows.push(match item {
+            HostMenuItem::Item { id, label } => Row::new(&path, format!("{PREFIX}{id}").as_str(), label.clone()),
+            HostMenuItem::Separator => Row::separator(&path),
+        });
     }
 }
 
@@ -176,7 +176,7 @@ mod tests {
         .unwrap()
     }
 
-    fn app_with(menu: Option<HostMenu>) -> PhotocraftApp {
+    fn app_with(menu: Option<HostMenu>) -> Box<PhotocraftApp> {
         let services = crate::Services { host_menu: menu, ..Default::default() };
         PhotocraftApp::new(photocraft_engine::Session::new(), services)
     }
@@ -185,9 +185,9 @@ mod tests {
     fn the_host_menu_sits_after_window_and_queues_clicks() {
         let mut app = app_with(Some(ayon()));
         let ctx = egui::Context::default();
-        assert_eq!(crate::menus::top_menus(&app), ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "View", "Window", "AYON", "Help"]);
-        let items = crate::menus::menu_items(&app);
-        let rows: Vec<&MenuItem> = items.iter().filter(|i| i.path == ["AYON"]).collect();
+        let items = crate::menus::base_rows(&app);
+        assert_eq!(crate::menus::top_menus_of(&items), ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "View", "Window", "AYON", "Help"]);
+        let rows: Vec<&Row> = items.iter().filter(|i| i.path == ["AYON"]).collect();
         assert_eq!(rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Workfiles…", "Load…", "---", "Publish…"]);
         // Usable with no document open, as the Workfiles tool must be.
         assert!(crate::menus::is_enabled(&app, "host.menu.workfiles"));
@@ -201,9 +201,9 @@ mod tests {
     #[test]
     fn without_a_host_menu_nothing_changes() {
         let mut app = app_with(None);
-        let tops = crate::menus::top_menus(&app);
+        let tops = crate::menus::top_menus_of(&crate::menus::base_rows(&app));
         assert_eq!(tops, TOP_MENUS);
-        assert!(crate::menus::menu_items(&app).iter().all(|i| !owns(&i.id)));
+        assert!(crate::menus::base_rows(&app).iter().all(|i| !owns(&i.command.id)));
         assert_eq!(drain(&mut app), json!({"events": []}));
         assert!(menu(&mut app, "host.menu.workfiles").is_some_and(|r| r.is_err()));
     }

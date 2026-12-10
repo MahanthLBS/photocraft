@@ -18,13 +18,13 @@ fn a_set_saves_switches_exports_and_imports_back() {
     assert_eq!((r["activeSet"].as_str(), r["modified"].as_bool(), r["sets"].clone()), (Some("Mine"), Some(false), json!(["Mine"])));
     // Export the set, go back to the defaults, then import the file: the bindings return.
     let xml = ks(&mut s, json!({"exportKys": true}))["kys"].as_str().expect("kys").to_string();
-    assert!(xml.contains("KeyboardCustomization/Mine=Mine") && xml.contains("pc-id=\"edit.copy\"><shortcut>F9</shortcut></command>"), "{xml}");
+    assert!(xml.contains("KeyboardCustomization/Mine=Mine") && xml.contains("craft-id=\"edit.copy\"><shortcut>F9</shortcut></command>"), "{xml}");
     let r = ks(&mut s, json!({"useSet": ""}));
     assert_eq!((r["overrides"].clone(), r["activeSet"].as_str()), (json!({}), Some("")));
     let r = ks(&mut s, json!({"reset": true, "importKys": xml}));
     assert_eq!(r["overrides"]["edit.copy"], "F9");
     assert_eq!(r["alternateOverrides"]["edit.copy"], json!([]), "Copy's F3 stays removed");
-    assert_eq!((r["activeSet"].as_str(), r["modified"].as_bool()), (Some("Mine"), Some(false)), "the file's set, in use: it is the saved one");
+    assert_eq!(r["modified"], true, "imported over the defaults");
     // Switch back to the saved set; a later unsaved edit marks it modified.
     ks(&mut s, json!({"useSet": "Mine"}));
     let r = ks(&mut s, json!({"set": {"edit.cut": "F8"}}));
