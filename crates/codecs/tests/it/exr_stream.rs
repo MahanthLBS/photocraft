@@ -143,6 +143,53 @@ fn mixed_samples_and_offset_data_window_keep_coordinates_and_values() {
     assert_eq!(rows, 35);
 }
 
+/// `bytes`, a single-part scan line OpenEXR, with a `chromaticities` attribute of `values` first in
+/// its header and its chunk offsets moved along.
+fn with_chromaticities(bytes: &[u8], values: [f32; 8]) -> Vec<u8> {
+    let mut attribute = b"chromaticities\0chromaticities\0\x20\0\0\0".to_vec();
+    for v in values {
+        attribute.extend_from_slice(&v.to_le_bytes());
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    // The header ends with an empty attribute name; the offset table follows, up to the first chunk.
+    let mut at = 8;
+    while bytes[at] != 0 {
+        let name = at + bytes[at..].iter().position(|&b| b == 0).unwrap() + 1;
+        let kind = name + bytes[name..].iter().position(|&b| b == 0).unwrap() + 1;
+        at = kind + 4 + u32::from_le_bytes(bytes[kind..kind + 4].try_into().unwrap()) as usize;
+    }
+    let table = at + 1;
+    let (mut entries, mut first_chunk) = (0, usize::MAX);
+    while table + 8 * entries < first_chunk {
+        first_chunk = first_chunk.min(u64_at(table + 8 * entries) as usize);
+        entries += 1;
+    }
+    let mut out = bytes[..8].to_vec();
+    out.extend_from_slice(&attribute);
+    out.extend_from_slice(&bytes[8..table]);
+    for i in 0..entries {
+        out.extend_from_slice(&(u64_at(table + 8 * i) + attribute.len() as u64).to_le_bytes());
+    }
+    out.extend_from_slice(&bytes[table + 8 * entries..]);
+    out
+}
+
+#[test]
+fn exr_chromaticities_reads_the_header_attribute() {
+    let bytes = fixture(ChannelLayout::Rgb, SampleType::F16, ExrCompression::Zip16);
+    assert_eq!(exr_chromaticities(&bytes), None, "no attribute: Rec. 709 by convention");
+    // What Nuke writes for ACES2065-1.
+    let ap0 = [0.7347_f32, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.3217, 0.3377];
+    let tagged = with_chromaticities(&bytes, ap0);
+    assert_eq!(exr_chromaticities(&tagged), Some(ap0));
+    // The pixels are the same either way.
+    assert_eq!(decode(&tagged).unwrap().data(), decode(&bytes).unwrap().data());
+    // Not an EXR, or cut short: nothing, no panic.
+    assert_eq!(exr_chromaticities(b"not an exr"), None);
+    assert_eq!(exr_chromaticities(&tagged[..20]), None);
+    assert_eq!(exr_chromaticities(&[]), None);
+}
+
 #[test]
 fn unsupported_variants_stay_on_the_guarded_legacy_path() {
     let bytes = fixture(ChannelLayout::Rgb, SampleType::F16, ExrCompression::Zip16);

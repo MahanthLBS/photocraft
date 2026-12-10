@@ -567,7 +567,8 @@ pub(crate) struct FootageTarget {
     profile: std::sync::Arc<photocraft_cms::Profile>,
     intent: photocraft_cms::Intent,
     bpc: bool,
-    exr_aces_cg: bool,
+    /// The colour space an EXR frame is read in.
+    exr: crate::file_cmds::ExrColor,
     /// Bytes of frames the import may keep.
     max_bytes: u64,
 }
@@ -575,6 +576,12 @@ pub(crate) struct FootageTarget {
 impl FootageTarget {
     /// The active document's target, with the limit `param_mb` (else the session's).
     fn of(s: &Session, param_mb: Option<u64>) -> Result<Self> {
+        Self::reading(s, param_mb, None)
+    }
+
+    /// [`of`](Self::of), with EXR frames read in the colour space a command named (its
+    /// `colorspace`, see [`crate::file_cmds::ExrColor`]).
+    fn reading(s: &Session, param_mb: Option<u64>, colorspace: Option<crate::file_cmds::ExrSpace>) -> Result<Self> {
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         Ok(Self {
             fmt: doc.pixel_format(),
@@ -583,7 +590,7 @@ impl FootageTarget {
             profile: crate::color_cmds::document_profile(doc),
             intent: s.color.settings.intent(),
             bpc: s.color.settings.bpc,
-            exr_aces_cg: s.prefs().file_handling.exr_aces_cg,
+            exr: crate::file_cmds::ExrColor::of(s, colorspace),
             max_bytes: footage_byte_limit(s, param_mb),
         })
     }
@@ -598,17 +605,18 @@ impl FootageTarget {
             profile: crate::color_cmds::working_profile(fmt.mode),
             intent: photocraft_cms::Intent::RelativeColorimetric,
             bpc: false,
-            exr_aces_cg: false,
+            exr: crate::file_cmds::ExrColor::none(),
             max_bytes: u64::MAX,
         }
     }
 
     /// Converts a decoded footage document into this target's colour space. `name` is the file
-    /// (an EXR is tagged with the File Handling ACEScg option, as File › Open does). Only footage
+    /// (an EXR is tagged with its colour space as File › Open does, or the one the command
+    /// named). Only footage
     /// that states its profile is converted (EXR always does: io tags it linear); untagged frames
     /// keep their values, as before, so a gray matte or mask sequence stays exact.
     fn adopt(&self, name: &str, doc: &mut Document) -> Result<()> {
-        crate::file_cmds::tag_exr_colorspace_with(self.exr_aces_cg, name, doc);
+        self.exr.tag(name, doc);
         if doc.icc_profile.is_none() || (doc.mode, &doc.icc_profile) == (self.mode, &self.icc) {
             return Ok(());
         }
@@ -974,7 +982,7 @@ fn new_from_file(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "layer.videoLayers.newVideoLayerFromFile";
     let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "need `path`".into() })?.to_string();
     let files = footage_files(&path, sequence_param(cmd, p)?)?;
-    let target = FootageTarget::of(s, None)?;
+    let target = FootageTarget::reading(s, None, crate::file_cmds::colorspace_param(cmd, p)?)?;
     let footage = load_frames(&files, &target, &footage_import_options(s))?;
     let fps = crate::timeline_cmds::fps_param(cmd, p)?;
     let name = footage_name(&files, &path);
@@ -1000,17 +1008,23 @@ fn footage_name(files: &[std::path::PathBuf], path: &str) -> String {
 }
 
 /// Open Image Sequence: a new document of the first file's size, depth and profile with the whole
-/// sequence as its video layer, on a timeline numbered as the files are.
+/// sequence as its video layer, on a timeline numbered as the files are. With `sequence: false`
+/// (File › Open of one numbered frame, answered "just this frame") the file (or each of `paths`)
+/// opens as an ordinary document instead.
 fn open_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.openImageSequence";
     let path = p.get("path").and_then(Value::as_str).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: "need `path`".into() })?.to_string();
     let fps = crate::timeline_cmds::fps_param(cmd, p)?;
+    let colorspace = crate::file_cmds::colorspace_param(cmd, p)?;
+    if !matches!(p.get("sequence"), None | Some(Value::Null)) && !sequence_param(cmd, p)? {
+        return open_frames_as_stills(s, p, &path, colorspace);
+    }
     let files = footage_files(&path, true)?;
     let first = files.first().ok_or_else(|| EngineError::Other(format!("no images in `{path}`")))?;
     let bytes = std::fs::read(first).map_err(|e| EngineError::Other(format!("read `{}`: {e}", first.display())))?;
     let first_name = first.to_string_lossy().into_owned();
     let mut doc = crate::file_cmds::import_with_options(&first_name, &bytes, &footage_import_options(s))?;
-    crate::file_cmds::tag_exr_colorspace(s, &first_name, &mut doc);
+    crate::file_cmds::ExrColor::of(s, colorspace.clone()).tag(&first_name, &mut doc);
     doc.layers.clear();
     doc.channels.clear();
     doc.selection = None;
@@ -1019,7 +1033,7 @@ fn open_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     doc.name = name.clone();
     let before = s.active_index();
     s.add_document(doc, None);
-    let loaded = FootageTarget::of(s, None).and_then(|target| load_frames(&files, &target, &footage_import_options(s)));
+    let loaded = FootageTarget::reading(s, None, colorspace).and_then(|target| load_frames(&files, &target, &footage_import_options(s)));
     let number = if files.len() > 1 { frame_number(&first_name) } else { None };
     let made = loaded.and_then(|footage| insert_video_layer(s, footage, fps, &name, footage_source(&files, path), number));
     match made {
@@ -1046,6 +1060,32 @@ fn open_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 }
+
+/// `file.openImageSequence` with `sequence: false`: each of `paths` (else `path`) opens as File ›
+/// Open opens it, its EXR values read in `colorspace` when one is named.
+fn open_frames_as_stills(s: &mut Session, p: &Value, path: &str, colorspace: Option<crate::file_cmds::ExrSpace>) -> Result<Value> {
+    let cmd = "file.openImageSequence";
+    let bad = |msg: &str| EngineError::BadParams { cmd: cmd.into(), msg: msg.into() };
+    let paths: Vec<String> = match p.get("paths") {
+        None | Some(Value::Null) => vec![path.to_string()],
+        Some(Value::Array(list)) if !list.is_empty() && list.len() <= MAX_STILLS => {
+            list.iter().map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect::<Option<_>>().ok_or_else(|| bad("every entry of `paths` must be a non-empty string"))?
+        }
+        Some(_) => return Err(bad(&format!("`paths` must list 1 to {MAX_STILLS} files"))),
+    };
+    let mut opened = Vec::with_capacity(paths.len());
+    for file in &paths {
+        let bytes = crate::file_cmds::read_file(file)?;
+        let r = crate::file_cmds::reading_as(colorspace.clone(), || {
+            crate::file_cmds::open_bytes_as_with_options(s, file, &bytes, None, Some(file.clone()), false)
+        })?;
+        opened.push(r);
+    }
+    Ok(json!({"opened": opened}))
+}
+
+/// Most files `file.openImageSequence` with `sequence: false` opens at once.
+const MAX_STILLS: usize = 64;
 
 /// What a video layer remembers as its footage: the folder or the first file of a sequence.
 fn footage_source(files: &[std::path::PathBuf], path: String) -> String {
@@ -1117,13 +1157,15 @@ fn footage_files(path: &str, sequence: bool) -> Result<Vec<std::path::PathBuf>> 
 }
 
 /// The control channel's capability-scoped New Video Layer from File (`app.newVideoLayer`):
-/// `p` is `{"paths": [str, …], "fps": number?, "name": str?, "memoryLimitMB": int?}`, one
+/// `p` is `{"paths": [str, …], "fps": number?, "name": str?, "memoryLimitMB": int?, "colorspace":
+/// str?}`, one
 /// footage file per path in the order given (the caller sorts a sequence); an animated GIF or
 /// WebP or a multi-page TIFF brings all its frames. Every file is read with `read`, which resolves
 /// the path beneath the automation read roots, never an ambient path. Same layer, timeline and
 /// limits as `layer.videoLayers.newVideoLayerFromFile`, except that `memoryLimitMB` (1 to
-/// [`MAX_FOOTAGE_LIMIT_MB`]) replaces the footage limit for this import; the reply is
-/// `{layer, frames}`.
+/// [`MAX_FOOTAGE_LIMIT_MB`]) replaces the footage limit for this import and `colorspace` names
+/// the colour space EXR frames are in (an OpenColorIO name such as `ACES - ACEScg`, see
+/// [`crate::file_cmds::ExrColor`]); the reply is `{layer, frames}`.
 pub fn new_video_layer_from_reader(
     s: &mut Session,
     p: &Value,
@@ -1209,7 +1251,7 @@ impl FootageRequest {
             })?),
         };
         let canvas = s.active().ok_or(EngineError::NoDocument)?.doc.bounds();
-        let target = FootageTarget::of(s, limit_mb)?;
+        let target = FootageTarget::reading(s, limit_mb, crate::file_cmds::colorspace_param(self.cmd, p)?)?;
         let opts = footage_import_options(s);
         let mut builder = FootageBuilder::new(&target, self.paths.len());
         for path in &self.paths {
@@ -1353,13 +1395,13 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let files = footage_files(&path, sequence_param(cmd, p)?)?;
     let id = s.active().and_then(|st| st.active_layer).ok_or(EngineError::NoDocument)?;
-    let target = FootageTarget::of(s, None)?;
+    let target = FootageTarget::reading(s, None, crate::file_cmds::colorspace_param(cmd, p)?)?;
     let frames = load_frames(&files, &target, &footage_import_options(s))?.frames;
     swap_footage(s, id, frames, Some(footage_source(&files, path)), None, keep, "Replace Footage")
 }
 
 /// The control channel's `app.replaceFootage {layer, paths, keepAltered?: true, fps?, center?,
-/// fit?, memoryLimitMB?}`: Replace Footage on a named video layer, its frame files read beneath
+/// fit?, memoryLimitMB?, colorspace?}`: Replace Footage on a named video layer, its frame files read beneath
 /// the automation read roots like [`new_video_layer_from_reader`]'s. The layer keeps its id, name,
 /// place and clip timing. With `keepAltered` the pixels painted on each frame go onto the new
 /// footage's same frame. Replies `{layer, frames, alteredKept, alteredDropped}` (footage frames
@@ -1452,7 +1494,7 @@ fn frames_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| EngineError::BadParams { cmd: "file.import.videoFramesToLayers".into(), msg: "need `path`".into() })?
         .to_string();
-    let target = FootageTarget::of(s, None)?;
+    let target = FootageTarget::reading(s, None, crate::file_cmds::colorspace_param("file.import.videoFramesToLayers", p)?)?;
     let fmt = target.fmt;
     let frames = load_frames(&footage_files(&path, false)?, &target, &footage_import_options(s))?.frames;
     let n = frames.len();
@@ -1779,7 +1821,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Open Image Sequence…",
             menu: &["File"],
             shortcut: None,
-            params: r#"{"path":file (one of the numbered files, or their folder), "fps":number?} → {document, layer, frames}"#,
+            params: r#"{"path":file (one of the numbered files, or their folder), "fps":number?, "sequence":bool=true (false: open `path`, or each of `paths` (1 to 64), as File › Open does, no timeline), "paths":[file]?, "colorspace":str? (what EXR files hold: an OpenColorIO colour space such as "ACES - ACEScg" or a PhotoCraft profile id; "auto" or absent: the pipeline's rules, the files' chromaticities, then preferences)} → {document, layer, frames}"#,
             enabled: |_| Ok(()),
             journal: false,
             run: open_sequence,

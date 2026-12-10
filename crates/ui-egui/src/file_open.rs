@@ -237,6 +237,16 @@ impl PhotocraftApp {
         crate::i18n::set_current(crate::i18n::Lang::from_pref(&self.session.prefs().interface.language));
         let mut paths: Vec<String> = paths.iter().map(|p| absolute(p)).collect();
         paths.sort_by(|a, b| natural_cmp(a, b));
+        // A frame of a numbered EXR sequence (a render or a prerender) is offered as the
+        // sequence, which plays in the Timeline; the dialog can still open just the frames.
+        #[cfg(not(target_arch = "wasm32"))]
+        let paths = {
+            let (sequences, rest) = exr_sequence_frames(paths, |p| Some(p.clone()));
+            for frames in sequences {
+                crate::menus::view_cmds::offer_sequence(self, "file.openImageSequence", &frames);
+            }
+            rest
+        };
         let batch = crate::jobs_ui::begin_batch(self);
         let mut opened = 0;
         for (seq, abs) in paths.iter().enumerate() {
@@ -318,6 +328,17 @@ impl PhotocraftApp {
         if target == DropTarget::Canvas && self.ui.transform.is_some() && files.iter().any(|f| !crate::preset_files_ui::is_preset_file(&dropped_name(f))) {
             crate::transform_tool::commit(self);
         }
+        // Frames of a numbered EXR sequence are offered as the sequence: on a canvas as a video
+        // layer of that document, elsewhere as a document of their own (Open Image Sequence).
+        #[cfg(not(target_arch = "wasm32"))]
+        let files = {
+            let (sequences, rest) = exr_sequence_frames(files, |f| if f.path().is_absolute() { path_text(f.path(), false).ok() } else { None });
+            let command = if target == DropTarget::Canvas { "layer.videoLayers.newVideoLayerFromFile" } else { "file.openImageSequence" };
+            for frames in sequences {
+                crate::menus::view_cmds::offer_sequence(self, command, &frames);
+            }
+            rest
+        };
         for f in files {
             let name = dropped_name(&f);
             if target == DropTarget::Canvas && !crate::preset_files_ui::is_preset_file(&name) {
@@ -629,6 +650,36 @@ fn canonical(_path: &str) -> Option<std::path::PathBuf> {
 /// since it was opened only matches its old path as written.
 fn same_file(p: &str, path: &str, canon: Option<&std::path::Path>) -> bool {
     p == path || canon.is_some_and(|c| std::path::Path::new(p) == c || canonical(p).is_some_and(|q| q == c))
+}
+
+/// Splits `items` into the frames of numbered OpenEXR sequences (whose folder holds more of their
+/// frames), grouped by sequence in the order first seen, and the rest, in their order. `path` is
+/// an item's file, `None` for one that has none on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn exr_sequence_frames<T>(items: Vec<T>, path: impl Fn(&T) -> Option<String>) -> (Vec<Vec<String>>, Vec<T>) {
+    use std::path::{Path, PathBuf};
+    // Per sequence: its folder, its frames' names, and the items' paths.
+    let mut groups: Vec<(Option<PathBuf>, std::collections::HashSet<std::ffi::OsString>, Vec<String>)> = Vec::new();
+    let mut rest = Vec::new();
+    for item in items {
+        let Some(p) = path(&item).filter(|p| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"))) else {
+            rest.push(item);
+            continue;
+        };
+        let file = Path::new(&p);
+        let (dir, name) = (file.parent().map(Path::to_path_buf), file.file_name().map(std::ffi::OsStr::to_os_string));
+        if let Some((_, _, frames)) = groups.iter_mut().find(|(d, names, _)| *d == dir && name.as_ref().is_some_and(|n| names.contains(n))) {
+            frames.push(p);
+            continue;
+        }
+        let siblings = photocraft_engine::sequence_files(file);
+        if siblings.len() > 1 {
+            groups.push((dir, siblings.iter().filter_map(|f| f.file_name().map(std::ffi::OsStr::to_os_string)).collect(), vec![p]));
+        } else {
+            rest.push(item);
+        }
+    }
+    (groups.into_iter().map(|(_, _, frames)| frames).collect(), rest)
 }
 
 #[cfg(test)]

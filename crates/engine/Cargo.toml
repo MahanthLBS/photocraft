@@ -38,6 +38,11 @@ blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 photocraft-codecs = { workspace = true }
 flate2 = { workspace = true }
 craft-print = { workspace = true }
+# Warnings about pipeline colour settings the app skips (`file_cmds::exr_color`).
+log = { workspace = true }
+# AYON imageio file rules match file paths by regular expression (`file_cmds::exr_color`);
+# already in the tree through bindgen.
+regex = "1"
 
 # Photoshop `.kys` shortcut sets (`edit.keyboardShortcuts` `importKys`); already in the tree
 # through photocraft-ui-egui and usvg.

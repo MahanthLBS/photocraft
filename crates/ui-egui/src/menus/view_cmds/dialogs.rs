@@ -70,6 +70,20 @@ fn load_footage(app: &mut PhotocraftApp, command: &str, params: Value) -> Result
 /// The picked footage file is one of a numbered sequence: whether to load all of it, and how fast
 /// it plays.
 fn sequence_dialog(app: &mut PhotocraftApp, command: &str, path: &str) -> Value {
+    sequence_form(app, command, path, None)
+}
+
+/// Frames of a numbered EXR sequence opened (File › Open, a drop on a tab or the window) or
+/// dropped on a canvas: offers the whole sequence, Open Image Sequence or New Video Layer from
+/// File, with its frame rate and colour space; the sequence choice turned off, File › Open opens
+/// just the `picked` frames, a drop on the canvas loads only the first. Returns the dialog's id.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offer_sequence(app: &mut PhotocraftApp, command: &str, picked: &[String]) -> Option<u64> {
+    let first = picked.first()?;
+    sequence_form(app, command, first, Some(picked))["dialog"].as_u64()
+}
+
+fn sequence_form(app: &mut PhotocraftApp, command: &str, path: &str, picked: Option<&[String]>) -> Value {
     let files = photocraft_engine::sequence_files(std::path::Path::new(path));
     let number = |f: Option<&std::path::PathBuf>| f.and_then(|f| photocraft_engine::frame_number(&f.to_string_lossy()));
     let frames = files.len().to_string();
@@ -84,7 +98,14 @@ fn sequence_dialog(app: &mut PhotocraftApp, command: &str, path: &str) -> Value 
     labels.insert("path".into(), json!(path.rsplit(['/', '\\']).next().unwrap_or(path)));
     labels.insert("fps".into(), json!(tl!("Frame Rate")));
     let label = match command {
-        "file.openImageSequence" => "Open Image Sequence…",
+        "file.openImageSequence" => {
+            if let Some(picked) = picked {
+                // Opened by File › Open or a drop: still free to open just the frames.
+                fields.insert("sequence".into(), json!(true));
+                fields.insert("paths".into(), json!(picked));
+            }
+            "Open Image Sequence…"
+        }
         "layer.videoLayers.replaceFootage" => {
             fields.insert("sequence".into(), json!(true));
             fields.insert("keepAltered".into(), json!(true));
@@ -100,10 +121,28 @@ fn sequence_dialog(app: &mut PhotocraftApp, command: &str, path: &str) -> Value 
         fields.insert("fps".into(), json!(fps));
     }
     labels.insert("sequence".into(), json!(about));
+    let mut choices = Map::new();
+    // EXR holds scene-linear values in a colour space the file may not state: the artist can
+    // name it, as a pipeline's loader does (`colorspace`).
+    if path.to_ascii_lowercase().ends_with(".exr") {
+        fields.insert("colorspace".into(), json!(AUTO_COLORSPACE));
+        labels.insert("colorspace".into(), json!(tl!("Color Space")));
+        labels.insert(AUTO_COLORSPACE.into(), json!(tl!("Automatic")));
+        choices.insert("colorspace".into(), json!(std::iter::once(AUTO_COLORSPACE).chain(EXR_COLORSPACES).collect::<Vec<_>>()));
+        for name in EXR_COLORSPACES {
+            labels.insert(name.into(), json!(name));
+        }
+    }
     fields.insert("__labels".into(), Value::Object(labels));
     app.ui.timeline.open = true;
-    json!({"dialog": form(app, command, label, Value::Object(fields), json!({}))})
+    json!({"dialog": form(app, command, label, Value::Object(fields), Value::Object(choices))})
 }
+
+/// The Color Space choice of an EXR sequence that leaves it to the pipeline's rules, the files'
+/// chromaticities and the preferences.
+const AUTO_COLORSPACE: &str = "auto";
+/// Colour spaces an EXR sequence can be read in, by their OpenColorIO (ACES config) names.
+const EXR_COLORSPACES: [&str; 6] = ["ACES - ACEScg", "ACES - ACES2065-1", "Utility - Linear - sRGB", "Utility - Linear - Rec.2020", "Utility - Linear - P3-D65", "Utility - Raw"];
 
 pub(super) fn form(app: &mut PhotocraftApp, command: &str, label: &str, fields: Value, choices: Value) -> u64 {
     let mut f = Map::new();

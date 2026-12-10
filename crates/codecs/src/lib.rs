@@ -342,6 +342,13 @@ pub fn exr_info(bytes: &[u8], limits: &Limits) -> Result<Vec<ExrPartInfo>, Codec
     exr::info(bytes, limits)
 }
 
+/// The primaries and white an OpenEXR file states for its values (its `chromaticities`
+/// attribute: red, green, blue and white xy), read from the headers alone. `None` when it states
+/// none (Rec. 709 primaries, D65, by the OpenEXR convention) or the headers can't be read.
+pub fn exr_chromaticities(bytes: &[u8]) -> Option<[f32; 8]> {
+    exr::chromaticities(bytes)
+}
+
 /// Decodes part `part` (an index into [`exr_info`]'s list) of an OpenEXR file.
 /// Deep parts stay with [`decode_deep_exr`]; a file that has any is refused here.
 pub fn decode_exr_part(bytes: &[u8], part: usize, opts: &DecodeOptions) -> Result<Image, CodecError> {

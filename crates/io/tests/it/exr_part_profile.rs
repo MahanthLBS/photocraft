@@ -99,6 +99,55 @@ fn selected_gray_exr_part_exports_like_ordinary_import() {
     }
 }
 
+/// `bytes`, a single-part scan line OpenEXR, with a `chromaticities` attribute of `values` first in
+/// its header and its chunk offsets moved along.
+fn with_chromaticities(bytes: &[u8], values: [f32; 8]) -> Vec<u8> {
+    let mut attribute = b"chromaticities\0chromaticities\0\x20\0\0\0".to_vec();
+    for v in values {
+        attribute.extend_from_slice(&v.to_le_bytes());
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    // The header ends with an empty attribute name; the offset table follows, up to the first chunk.
+    let mut at = 8;
+    while bytes[at] != 0 {
+        let name = at + bytes[at..].iter().position(|&b| b == 0).unwrap() + 1;
+        let kind = name + bytes[name..].iter().position(|&b| b == 0).unwrap() + 1;
+        at = kind + 4 + u32::from_le_bytes(bytes[kind..kind + 4].try_into().unwrap()) as usize;
+    }
+    let table = at + 1;
+    let (mut entries, mut first_chunk) = (0, usize::MAX);
+    while table + 8 * entries < first_chunk {
+        first_chunk = first_chunk.min(u64_at(table + 8 * entries) as usize);
+        entries += 1;
+    }
+    let mut out = bytes[..8].to_vec();
+    out.extend_from_slice(&attribute);
+    out.extend_from_slice(&bytes[8..table]);
+    for i in 0..entries {
+        out.extend_from_slice(&(u64_at(table + 8 * i) + attribute.len() as u64).to_le_bytes());
+    }
+    out.extend_from_slice(&bytes[table + 8 * entries..]);
+    out
+}
+
+/// An EXR stating its primaries (Nuke writes ACES2065-1's) opens on them, by File › Open and by
+/// part, with its samples unchanged; one stating Rec. 709 stays linear sRGB.
+#[test]
+fn exr_chromaticities_pick_the_profile() {
+    let ap0 = [0.7347_f32, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.3217, 0.3377];
+    let rec709 = [0.64_f32, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329];
+    for layout in [ChannelLayout::Rgb, ChannelLayout::Rgba] {
+        let plain = exr(layout, CodecSample::F16);
+        let tagged = with_chromaticities(&plain, ap0);
+        let opened = import("ap0.exr", &tagged).unwrap().document;
+        assert_eq!(opened.icc_profile, Some(photocraft_cms::builtin::aces_2065_1().to_bytes()), "{layout:?}");
+        assert_eq!(selected_part(&tagged).document.icc_profile, opened.icc_profile, "{layout:?}: part import agrees");
+        assert_eq!(samples(&opened), samples(&import("plain.exr", &plain).unwrap().document), "{layout:?}: values kept");
+        let opened = import("709.exr", &with_chromaticities(&plain, rec709)).unwrap().document;
+        assert_eq!(opened.icc_profile, Some(Builtin::LinearSrgb.profile().to_bytes()), "{layout:?}");
+    }
+}
+
 #[test]
 fn selected_rgb_exr_part_keeps_linear_srgb() {
     for depth in [CodecSample::F16, CodecSample::F32] {

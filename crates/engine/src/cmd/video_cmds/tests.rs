@@ -1318,3 +1318,116 @@ fn video_layer_from_reader_rejects_bad_requests() {
     let mut none = Session::new();
     assert!(new_video_layer_from_reader(&mut none, &json!({"paths": ["ok.png"]}), &mut read).is_err(), "no document");
 }
+
+/// A 4 × 4 EXR of `rgb` everywhere, with a `chromaticities` attribute of `chroma` when given.
+fn exr_bytes(rgb: [f32; 3], chroma: Option<[f32; 8]>) -> Vec<u8> {
+    use photocraft_codecs::{ChannelLayout, Format, Image};
+    let samples: Vec<f32> = (0..16).flat_map(|_| [rgb[0], rgb[1], rgb[2], 1.0]).collect();
+    let image = Image::from_f32(4, 4, ChannelLayout::Rgba, &samples).unwrap();
+    let bytes = photocraft_codecs::encode(&image, Format::OpenExr, &Default::default()).unwrap();
+    match chroma {
+        Some(chroma) => with_chromaticities(&bytes, chroma),
+        None => bytes,
+    }
+}
+
+/// `bytes`, a single-part scan line OpenEXR, with a `chromaticities` attribute of `values` first in
+/// its header and its chunk offsets moved along.
+fn with_chromaticities(bytes: &[u8], values: [f32; 8]) -> Vec<u8> {
+    let mut attribute = b"chromaticities\0chromaticities\0\x20\0\0\0".to_vec();
+    for v in values {
+        attribute.extend_from_slice(&v.to_le_bytes());
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    // The header ends with an empty attribute name; the offset table follows, up to the first chunk.
+    let mut at = 8;
+    while bytes[at] != 0 {
+        let name = at + bytes[at..].iter().position(|&b| b == 0).unwrap() + 1;
+        let kind = name + bytes[name..].iter().position(|&b| b == 0).unwrap() + 1;
+        at = kind + 4 + u32::from_le_bytes(bytes[kind..kind + 4].try_into().unwrap()) as usize;
+    }
+    let table = at + 1;
+    let (mut entries, mut first_chunk) = (0, usize::MAX);
+    while table + 8 * entries < first_chunk {
+        first_chunk = first_chunk.min(u64_at(table + 8 * entries) as usize);
+        entries += 1;
+    }
+    let mut out = bytes[..8].to_vec();
+    out.extend_from_slice(&attribute);
+    out.extend_from_slice(&bytes[8..table]);
+    for i in 0..entries {
+        out.extend_from_slice(&(u64_at(table + 8 * i) + attribute.len() as u64).to_le_bytes());
+    }
+    out.extend_from_slice(&bytes[table + 8 * entries..]);
+    out
+}
+
+/// What Nuke writes for ACES2065-1.
+const AP0_CHROMA: [f32; 8] = [0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.3217, 0.3377];
+
+/// `colorspace` says which colour space EXR footage holds (what AYON's loader passes): the same
+/// values become other colours in the document, as the name says; one PhotoCraft doesn't know is
+/// refused and adds nothing.
+#[test]
+fn a_named_colorspace_decides_how_exr_footage_reads() {
+    let exr = exr_bytes([0.4, 0.1, 0.05], None);
+    let load = |colorspace: Value| -> std::result::Result<Vec<f32>, EngineError> {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 4, "height": 4, "depth": 32})).unwrap();
+        let mut read = |_: &str| -> std::result::Result<Vec<u8>, String> { Ok(exr.clone()) };
+        let r = new_video_layer_from_reader(&mut s, &json!({"paths": ["p.1001.exr", "p.1002.exr"], "colorspace": colorspace}), &mut read)?;
+        Ok(frame_rgb(&s, LayerId(r["layer"].as_u64().unwrap()), 1))
+    };
+    let auto = load(Value::Null).unwrap();
+    assert_eq!(load(json!("auto")).unwrap(), auto);
+    // The file states no primaries: linear sRGB, by convention.
+    assert_eq!(load(json!("Utility - Linear - sRGB")).unwrap(), auto);
+    let acescg = load(json!("ACES - ACEScg")).unwrap();
+    let ap0 = load(json!("ACES - ACES2065-1")).unwrap();
+    // AP1 and AP0 are wider than sRGB: the same red reads more saturated, AP0's the most.
+    let saturation = |c: &[f32]| c[0] - c[2];
+    assert!(saturation(&acescg) > saturation(&auto) + 0.05, "{acescg:?} vs {auto:?}");
+    assert!(saturation(&ap0) > saturation(&acescg), "{ap0:?} vs {acescg:?}");
+    // Raw data keeps its values.
+    let raw = load(json!("Utility - Raw")).unwrap();
+    assert!((raw[0] - 0.4).abs() < 1e-3 && (raw[2] - 0.05).abs() < 1e-3, "{raw:?}");
+    for bad in [json!("scene_linear"), json!("ACES - ACEScct"), json!(7)] {
+        let mut s = session();
+        let mut read = |_: &str| -> std::result::Result<Vec<u8>, String> { Ok(exr.clone()) };
+        assert!(matches!(new_video_layer_from_reader(&mut s, &json!({"paths": ["p.1.exr"], "colorspace": bad}), &mut read), Err(EngineError::BadParams { .. })));
+        assert_eq!(s.active().unwrap().doc.layers.len(), 1, "{bad}: nothing added");
+    }
+}
+
+/// Open Image Sequence reads a sequence of EXRs stating ACES2065-1 in it, or in the colour space
+/// named; `sequence: false` opens the chosen frames as ordinary documents, in the space named.
+#[test]
+fn open_image_sequence_reads_exr_chromaticities_or_the_named_colorspace() {
+    let dir = tmpdir("exr-ap0");
+    let paths: Vec<String> = (1001..1004).map(|n| format!("{dir}/pr.{n}.exr")).collect();
+    for p in &paths {
+        std::fs::write(p, exr_bytes([0.4, 0.1, 0.05], Some(AP0_CHROMA))).unwrap();
+    }
+    let ap0 = photocraft_cms::builtin::aces_2065_1().to_bytes();
+    let acescg = photocraft_cms::Builtin::AcesCg.profile().to_bytes();
+    let profile = |s: &Session| s.active().unwrap().doc.icc_profile.clone();
+    let mut s = Session::new();
+    let r = s.execute("file.openImageSequence", json!({"path": paths[1], "fps": 24})).unwrap();
+    assert_eq!(r["frames"], 3);
+    assert_eq!(profile(&s), Some(ap0.clone()), "the files' chromaticities");
+    s.execute("file.openImageSequence", json!({"path": paths[0], "colorspace": "ACES - ACEScg"})).unwrap();
+    assert_eq!(profile(&s), Some(acescg.clone()), "the named colour space wins");
+    let docs = s.documents().len();
+    let r = s.execute("file.openImageSequence", json!({"path": paths[0], "sequence": false, "paths": [paths[0], paths[2]], "colorspace": "ACES - ACEScg"})).unwrap();
+    assert_eq!(r["opened"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(s.documents().len(), docs + 2);
+    assert!(s.active().unwrap().doc.timeline.is_none(), "a still");
+    assert_eq!(profile(&s), Some(acescg.clone()));
+    s.execute("file.openImageSequence", json!({"path": paths[2], "sequence": false})).unwrap();
+    assert_eq!(profile(&s), Some(ap0), "an ordinary open reads the chromaticities, the named space is gone");
+    // A `sequence` that is no boolean, and `paths` that list no files, are refused.
+    for bad in [json!({"path": paths[0], "sequence": "no"}), json!({"path": paths[0], "sequence": false, "paths": []}), json!({"path": paths[0], "sequence": false, "paths": [3]})] {
+        assert!(matches!(s.execute("file.openImageSequence", bad.clone()), Err(EngineError::BadParams { .. })), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

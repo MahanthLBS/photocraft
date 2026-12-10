@@ -284,11 +284,12 @@ pub(crate) fn apply_flat_format(r: &mut ImportResult, bytes: &[u8], format: Opti
     }
     // OpenEXR and Radiance HDR hold linear, scene-referred values (Rec. 709 primaries unless
     // stated otherwise, and an OpenEXR `Y` is linear luminance): tag them linear sRGB or linear
-    // gray so they display and convert correctly.
+    // gray so they display and convert correctly. An OpenEXR's `chromaticities` state other
+    // primaries (ACES2065-1 from an ACES-compliant writer): linear light on those.
     let d = &mut r.document;
     if d.icc_profile.is_none() && matches!(format, Some(Format::OpenExr | Format::Hdr)) {
         d.icc_profile = match d.mode {
-            ColorMode::Rgb => Some(photocraft_cms::Builtin::LinearSrgb.profile().to_bytes()),
+            ColorMode::Rgb => Some(exr_rgb_profile(format, bytes)),
             ColorMode::Grayscale => Some(photocraft_cms::builtin::linear_gray().to_bytes()),
             _ => None,
         };
@@ -304,6 +305,16 @@ pub(crate) fn apply_flat_format(r: &mut ImportResult, bytes: &[u8], format: Opti
         }
     }
     Ok(())
+}
+
+/// The profile of an RGB OpenEXR or Radiance HDR file: linear light on the primaries an
+/// OpenEXR's `chromaticities` state, else linear sRGB.
+pub(crate) fn exr_rgb_profile(format: Option<Format>, bytes: &[u8]) -> Arc<Vec<u8>> {
+    format
+        .filter(|f| *f == Format::OpenExr)
+        .and_then(|_| codecs::exr_chromaticities(bytes))
+        .and_then(photocraft_cms::builtin::exr_chromaticities)
+        .map_or_else(|| photocraft_cms::Builtin::LinearSrgb.profile().to_bytes(), |p| p.to_bytes())
 }
 
 /// A PQ or HLG image, which the decoder turned into linear light, on primaries

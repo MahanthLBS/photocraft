@@ -115,6 +115,9 @@ impl PhotocraftApp {
         };
         // Preferences › Raw Defaults › Resolution, as the engine's open applies it.
         photocraft_engine::file_cmds::raw_defaults(&self.session, &warnings, &mut doc);
+        // An OpenEXR's colour space (the pipeline's rules, its chromaticities, File Handling's
+        // ACEScg option), as the background open decides it.
+        photocraft_engine::file_cmds::tag_exr_colorspace(&self.session, name, &mut doc);
         // Edit › Color Settings policies apply on open; Ask When Opening holds the file back
         // until its prompt is answered, and later files wait behind it (`open_prompt`).
         // Missing fonts are read from the document itself: it may not be open yet (#4559).
@@ -175,6 +178,8 @@ impl PhotocraftApp {
         opts.psd_high_memory_approved = approved;
         let (mut doc, warnings) = import(name, bytes, &opts)?;
         photocraft_engine::file_cmds::raw_defaults(&self.session, &warnings, &mut doc);
+        // An OpenEXR's colour space as File › Open reads it: AYON's Load Image opens frames here.
+        photocraft_engine::file_cmds::tag_exr_colorspace(&self.session, name, &mut doc);
         // The caller records the path it read from.
         self.session.add_document(doc, None);
         if let Some(st) = self.session.active_mut() {

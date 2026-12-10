@@ -1855,3 +1855,100 @@ fn open_as_smart_object_opens_in_the_background_in_name_order() {
     assert!(app.ui.notices.iter().any(|n| n.error && n.title.starts_with("Couldn't open bad.png")), "the unreadable file is reported");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 4 × 4 OpenEXR of linear grey.
+fn exr_bytes() -> Vec<u8> {
+    use photocraft_codecs::{ChannelLayout, Format, Image};
+    let image = Image::from_f32(4, 4, ChannelLayout::Rgb, &[0.18; 48]).unwrap();
+    photocraft_codecs::encode(&image, Format::OpenExr, &Default::default()).unwrap()
+}
+
+#[test]
+fn exr_sequence_frames_group_by_sequence_and_keep_the_rest() {
+    let (dir, paths) = files("exr-group", &["a.1001.exr", "a.1002.exr", "b_0001.EXR", "b_0002.EXR", "lone.exr", "c.1001.png", "c.1002.png"], &exr_bytes());
+    let picked = vec![paths[4].clone(), paths[1].clone(), paths[5].clone(), paths[2].clone(), paths[0].clone(), "/nowhere/x.1001.exr".to_string()];
+    let (groups, rest) = exr_sequence_frames(picked, |p| Some(p.clone()));
+    assert_eq!(groups, vec![vec![paths[1].clone(), paths[0].clone()], vec![paths[2].clone()]]);
+    // A lone EXR, other formats and files that aren't there stay as they were.
+    assert_eq!(rest, vec![paths[4].clone(), paths[5].clone(), "/nowhere/x.1001.exr".to_string()]);
+    let (groups, rest) = exr_sequence_frames(vec![1, 2], |_| None);
+    assert!(groups.is_empty() && rest == [1, 2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File › Open of a frame of a numbered EXR sequence (a prerender) offers the whole sequence,
+/// which plays in the Timeline; answered "not a sequence", it opens the frame alone. A lone EXR
+/// opens as before.
+#[test]
+fn file_open_offers_the_sequence_of_a_numbered_exr() {
+    let (dir, paths) = files("exr-open", &["pr.1001.exr", "pr.1002.exr", "pr.1003.exr", "lone.exr"], &exr_bytes());
+    let (mut app, _) = app_with(Vec::new());
+    app.open_paths(&[paths[1].clone(), paths[3].clone()]);
+    assert_eq!(app.ui.dialogs.len(), 1, "one dialog, for the sequence");
+    let f = app.ui.dialogs[0].fields.clone();
+    assert_eq!(f["__command"], "file.openImageSequence");
+    assert_eq!(f["sequence"], true);
+    assert_eq!(f["paths"], json!([paths[1]]));
+    assert_eq!(f["colorspace"], "auto");
+    assert!(f["__choices"]["colorspace"].as_array().unwrap().iter().any(|c| c == "ACES - ACEScg"));
+    assert!(doc_names(&app).iter().all(|n| !n.starts_with("pr.")), "{:?}", doc_names(&app));
+    assert!(doc_names(&app).iter().any(|n| n == "lone.exr"), "{:?}", doc_names(&app));
+    let id = app.ui.dialogs[0].id;
+    crate::dialogs::confirm(&mut app, id).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.timeline.as_ref().map(|t| (t.duration, t.start_number)), Some((3, 1001)));
+    // Just this frame.
+    app.open_paths(&[paths[0].clone()]);
+    let d = app.ui.dialogs.last_mut().unwrap();
+    d.fields.insert("sequence".into(), json!(false));
+    let id = d.id;
+    crate::dialogs::confirm(&mut app, id).unwrap();
+    assert!(app.session.active().unwrap().doc.timeline.is_none());
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(paths[0].as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Frames of a numbered EXR sequence dropped on a canvas are offered as a video layer of that
+/// document; dropped elsewhere, as a document of their own. Other files are placed or opened as
+/// before.
+#[test]
+fn dropped_exr_frames_are_offered_as_their_sequence() {
+    let (dir, paths) = files("exr-drop", &["pr.1001.exr", "pr.1002.exr"], &exr_bytes());
+    let ctx = egui::Context::default();
+    let mut app = app_with_canvas();
+    let layers = layer_count(&app);
+    app.open_dropped(&ctx, paths.iter().map(|p| dropped(p.as_str(), Err("egui's reader must not be used".into()))).collect(), Some(egui::pos2(400.0, 300.0)));
+    assert_eq!(app.ui.dialogs.len(), 1);
+    assert_eq!(app.ui.dialogs[0].fields["__command"], "layer.videoLayers.newVideoLayerFromFile");
+    assert_eq!(app.ui.dialogs[0].fields["sequence"], true);
+    assert!(app.drop_places.is_empty(), "nothing queued to place");
+    let id = app.ui.dialogs[0].id;
+    crate::dialogs::confirm(&mut app, id).unwrap();
+    assert_eq!(layer_count(&app), layers + 1);
+    assert!(app.session.active().unwrap().doc.timeline.is_some());
+    // Elsewhere: Open Image Sequence.
+    app.open_dropped(&ctx, vec![dropped(paths[0].as_str(), Err("egui's reader must not be used".into()))], None);
+    assert_eq!(app.ui.dialogs.last().unwrap().fields["__command"], "file.openImageSequence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `app.open` (automation; AYON's Load Image opens through it) reads an EXR's colour space as File ›
+/// Open's background open does: here the File Handling ACEScg option, on a file stating no primaries.
+#[test]
+fn automation_open_tags_exr_colour_as_file_open_does() {
+    let services = Services {
+        import: Some(Box::new(|name: &str, _bytes: &[u8], _opts: &photocraft_io::ImportOptions| {
+            // What io gives an EXR stating no primaries (and here any other file too).
+            let mut d = Document::new(name, Size::new(4, 4), ColorMode::Rgb, SampleType::F32);
+            d.icc_profile = Some(photocraft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            Ok((d, Vec::new()))
+        })),
+        ..Default::default()
+    };
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+    app.session.edit_prefs(|p| p.file_handling.exr_aces_cg = true);
+    app.open_automation_bytes("pr.1001.exr", b"exr").unwrap();
+    assert_eq!(app.session.active().unwrap().doc.icc_profile, Some(photocraft_cms::Builtin::AcesCg.profile().to_bytes()));
+    app.open_automation_bytes("a.png", b"png").unwrap();
+    assert_eq!(app.session.active().unwrap().doc.icc_profile, Some(photocraft_cms::Builtin::LinearSrgb.profile().to_bytes()), "other files keep theirs");
+}

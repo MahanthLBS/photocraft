@@ -32,11 +32,14 @@
 //!   roots; reply with `warnings`. A PSD/PSB save of a document with a timeline or video layers is
 //!   refused unless `allowFlatten: true` (it would keep only the current frame)
 //! - `app.quit`
-//! - `app.newVideoLayer {paths, fps?, name?, center?, fit?, memoryLimitMB?}`: New Video Layer from
-//!   File with every frame file read under the automation read roots, in the order given, centred
-//!   on the canvas unless `center: false` (`fit: true` scales it to fit first); `memoryLimitMB`
-//!   replaces the footage limit for this import; reply `{layer, frames}`
-//! - `app.replaceFootage {layer, paths, keepAltered?, fps?, center?, fit?, memoryLimitMB?}`:
+//! - `app.newVideoLayer {paths, fps?, name?, center?, fit?, memoryLimitMB?, colorspace?}`: New
+//!   Video Layer from File with every frame file read under the automation read roots, in the
+//!   order given, centred on the canvas unless `center: false` (`fit: true` scales it to fit
+//!   first); `memoryLimitMB` replaces the footage limit for this import; `colorspace` is the
+//!   colour space EXR frames hold (an OpenColorIO name such as `ACES - ACEScg`, or a PhotoCraft
+//!   profile id; an unknown one is refused); reply `{layer, frames}`
+//! - `app.replaceFootage {layer, paths, keepAltered?, fps?, center?, fit?, memoryLimitMB?,
+//!   colorspace?}`:
 //!   Replace Footage on a video layer, its frame files read like `app.newVideoLayer`'s; the layer
 //!   keeps its id, name and place, and its painted pixels unless `keepAltered: false`; reply
 //!   `{layer, frames, alteredKept, alteredDropped}`

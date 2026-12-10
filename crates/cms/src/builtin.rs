@@ -267,6 +267,108 @@ const BT709: [[f64; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
 const P3: [[f64; 2]; 3] = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
 /// Rec. 2020 primaries (xy).
 const BT2020: [[f64; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+/// ACES AP1 primaries (xy), ACEScg's (SMPTE ST 2065-1 / Academy S-2014-004).
+const AP1: [[f64; 2]; 3] = [[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]];
+/// ACES AP0 primaries (xy), ACES2065-1's (SMPTE ST 2065-1). The blue primary lies outside the
+/// spectral locus: AP0 covers every colour.
+const AP0: [[f64; 2]; 3] = [[0.7347, 0.2653], [0.0, 1.0], [0.0001, -0.0770]];
+/// The ACES white point (xy), close to D60.
+const ACES_WHITE: [f64; 2] = [0.32168, 0.33767];
+
+/// ACES2065-1: scene-linear light on the AP0 primaries with the ACES white point, the ACES
+/// interchange space (an ACES-compliant OpenEXR holds it).
+pub fn aces_2065_1() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| rgb("ACES2065-1 (AP0, linear, PhotoCraft)", AP0, math::xy_to_xyz(ACES_WHITE), Curve::Gamma(1.0)))
+}
+
+/// Scene-linear light on the Rec. 2020 primaries, D65.
+pub fn linear_rec2020() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| rgb("Linear Rec. 2020 (PhotoCraft)", BT2020, d65(), Curve::Gamma(1.0)))
+}
+
+/// Scene-linear light on the P3 primaries, D65.
+pub fn linear_p3_d65() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| rgb("Linear P3-D65 (PhotoCraft)", P3, d65(), Curve::Gamma(1.0)))
+}
+
+/// Primaries and white as an OpenEXR `chromaticities` attribute lists them: red, green and blue
+/// xy, then white xy.
+pub type Chromaticities = [f32; 8];
+
+/// The colour space an OpenEXR `chromaticities` attribute states for the file's linear values:
+/// a built-in profile when the attribute names its primaries and white (within 0.002, what a
+/// file rounds them to), else a linear profile on the stated ones. `None` when they make no RGB
+/// space (a white or primary with no luminance, values that aren't finite, or primaries in a
+/// line).
+pub fn exr_chromaticities(c: Chromaticities) -> Option<Profile> {
+    let c = c.map(f64::from);
+    if c.iter().any(|v| !v.is_finite() || v.abs() > 10.0) || [c[1], c[3], c[5], c[7]].iter().any(|y| y.abs() < 1e-6) {
+        return None;
+    }
+    let prim = [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]]];
+    let white = [c[6], c[7]];
+    let near = |p: [[f64; 2]; 3], w: [f64; 2]| {
+        prim.iter().flatten().zip(p.iter().flatten()).chain(white.iter().zip(w.iter())).all(|(a, b)| (a - b).abs() < 2e-3)
+    };
+    let known = if near(BT709, math::D65_XY) {
+        Some(Builtin::LinearSrgb.profile())
+    } else if near(AP1, ACES_WHITE) {
+        Some(Builtin::AcesCg.profile())
+    } else if near(AP0, ACES_WHITE) {
+        Some(aces_2065_1())
+    } else if near(BT2020, math::D65_XY) {
+        Some(linear_rec2020())
+    } else if near(P3, math::D65_XY) {
+        Some(linear_p3_d65())
+    } else {
+        None
+    };
+    if let Some(p) = known {
+        return Some(p.clone());
+    }
+    let white = math::xy_to_xyz(white);
+    // `rgb` needs primaries that span a space: checked here so it can't fail.
+    math::rgb_to_xyz_matrix(prim[0], prim[1], prim[2], white)?;
+    Some(rgb("Linear RGB from OpenEXR chromaticities (PhotoCraft)", prim, white, Curve::Gamma(1.0)))
+}
+
+/// What a colour space name stands for, as OpenColorIO configs (the ACES 1.x configs, the ACES
+/// studio configs, Nuke's default) and PhotoCraft name them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NamedSpace {
+    /// Values in a colour space with this profile.
+    Profile(&'static Profile),
+    /// Data, not colour (`Raw`, `Utility - Raw`, `Non-Color`): kept as they are, never converted.
+    Raw,
+}
+
+/// The colour space a name stands for: an OpenColorIO colour space name (`ACES - ACEScg`,
+/// `ACEScg`, `ACES - ACES2065-1`, `Utility - Linear - sRGB`, `lin_rec709`, `sRGB - Texture`,
+/// `Raw`…) or a built-in profile's id or description (`aces-cg`, `linear-srgb`, `srgb`…). Case,
+/// spaces and punctuation don't matter. `None` for one it doesn't know, a role (`scene_linear`,
+/// whose colour space the config says) or an encoding no profile describes (ACEScct, ACEScc,
+/// camera log curves).
+pub fn named_space(name: &str) -> Option<NamedSpace> {
+    let n: String = name.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let profile = match n.as_str() {
+        "" => return None,
+        "raw" | "utilityraw" | "noncolor" | "data" | "rawdata" => return Some(NamedSpace::Raw),
+        "aces20651" | "acesaces20651" | "aces2065" | "ap0" | "linap0" | "linearap0" | "acesap0" | "acesinterchange" => aces_2065_1(),
+        "acescg" | "acesacescg" | "ap1" | "linap1" | "linearap1" | "acesap1" => Builtin::AcesCg.profile(),
+        "linearsrgb" | "linsrgb" | "srgblinear" | "linrec709" | "linearrec709" | "rec709linear" | "linear709" | "utilitylinearsrgb"
+        | "utilitylinearrec709" | "linear" | "linearrec709srgb" | "scenelinearrec709srgb" | "lin709" => Builtin::LinearSrgb.profile(),
+        "linrec2020" | "linearrec2020" | "rec2020linear" | "utilitylinearrec2020" | "scenelinearrec2020" => linear_rec2020(),
+        "linp3d65" | "linearp3d65" | "p3d65linear" | "utilitylinearp3d65" | "scenelinearp3d65" => linear_p3_d65(),
+        "srgbtexture" | "utilitysrgbtexture" | "srgbencodedrec709srgb" | "srgbrec709" | "outputsrgb" | "srgbdisplay" | "srgbencoded" => {
+            Builtin::Srgb.profile()
+        }
+        _ => return Builtin::from_id(name).map(|b| NamedSpace::Profile(b.profile())),
+    };
+    Some(NamedSpace::Profile(profile))
+}
 
 /// Rec. 709 OETF inverse: V = 1.099 L^0.45 − 0.099 (L ≥ 0.018), 4.5 L below.
 fn rec709_trc() -> Curve {
@@ -315,7 +417,7 @@ fn build(b: Builtin) -> Profile {
         [[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]],
         [[0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001]],
         BT2020,
-        [[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]],
+        AP1,
     );
     match b {
         Builtin::Srgb => rgb(b.description(), srgb_p, d65(), srgb_trc()),
@@ -325,7 +427,7 @@ fn build(b: Builtin) -> Profile {
         Builtin::LinearSrgb => rgb(b.description(), srgb_p, d65(), Curve::Gamma(1.0)),
         // ACEScg is scene-linear on the AP1 primaries with the ACES white point (~D60,
         // xy 0.32168/0.33767, the ACES 2065-1 neutral).
-        Builtin::AcesCg => rgb(b.description(), ap1, math::xy_to_xyz([0.32168, 0.33767]), Curve::Gamma(1.0)),
+        Builtin::AcesCg => rgb(b.description(), ap1, math::xy_to_xyz(ACES_WHITE), Curve::Gamma(1.0)),
         Builtin::Rec2020 => rgb(b.description(), bt2020, d65(), rec709_trc()),
         Builtin::GrayGamma22 => gray(b.description(), Curve::Gamma(2.2)),
         Builtin::SGray => gray(b.description(), srgb_trc()),
@@ -361,5 +463,82 @@ mod tests {
         assert!(cicp_rgb(9, 16, false).is_none());
         assert!(cicp_rgb(2, 13, false).is_none());
         assert!(cicp_rgb(u16::MAX, u16::MAX, true).is_none());
+    }
+
+    /// What Nuke and other OpenEXR writers put in `chromaticities`, as stored (f32, rounded).
+    const AP0_EXR: Chromaticities = [0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.3217, 0.3377];
+
+    #[test]
+    fn exr_chromaticities_name_the_builtin_spaces() {
+        let desc = |c: Chromaticities| exr_chromaticities(c).map(|p| p.description);
+        assert_eq!(desc(AP0_EXR).as_deref(), Some(aces_2065_1().description.as_str()));
+        assert_eq!(desc([0.713, 0.293, 0.165, 0.83, 0.128, 0.044, 0.32168, 0.33767]).as_deref(), Some(Builtin::AcesCg.description()));
+        assert_eq!(desc([0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329]).as_deref(), Some(Builtin::LinearSrgb.description()));
+        assert_eq!(desc([0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329]).as_deref(), Some(linear_rec2020().description.as_str()));
+        assert_eq!(desc([0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329]).as_deref(), Some(linear_p3_d65().description.as_str()));
+    }
+
+    #[test]
+    fn other_exr_chromaticities_get_a_linear_profile_on_them() {
+        // Adobe RGB primaries, D65: no built-in linear one.
+        let p = exr_chromaticities([0.64, 0.33, 0.21, 0.71, 0.15, 0.06, 0.3127, 0.329]).unwrap();
+        assert_eq!(p.trc, Some([Curve::Gamma(1.0), Curve::Gamma(1.0), Curve::Gamma(1.0)]));
+        assert!(p.description.contains("chromaticities"), "{}", p.description);
+        assert!(Profile::parse(&p.to_bytes()).is_ok(), "encodes as a valid ICC profile");
+        assert_ne!(p.matrix, Builtin::LinearSrgb.profile().matrix);
+    }
+
+    #[test]
+    fn exr_chromaticities_that_make_no_space_are_refused() {
+        // A primary or white with no luminance, values that aren't finite, primaries in a line.
+        assert!(exr_chromaticities([0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.0]).is_none());
+        assert!(exr_chromaticities([0.64, 0.0, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329]).is_none());
+        assert!(exr_chromaticities([f32::NAN, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329]).is_none());
+        assert!(exr_chromaticities([f32::INFINITY; 8]).is_none());
+        assert!(exr_chromaticities([0.2, 0.2, 0.3, 0.3, 0.4, 0.4, 0.3127, 0.329]).is_none());
+        assert!(exr_chromaticities([0.0; 8]).is_none());
+    }
+
+    #[test]
+    fn colour_space_names_of_ocio_configs_and_builtins() {
+        let p = |n: &str| match named_space(n) {
+            Some(NamedSpace::Profile(p)) => Some(p.description.clone()),
+            Some(NamedSpace::Raw) => Some("raw".into()),
+            None => None,
+        };
+        let ap0 = Some(aces_2065_1().description.clone());
+        let ap1 = Some(Builtin::AcesCg.description().to_string());
+        let lin = Some(Builtin::LinearSrgb.description().to_string());
+        for n in ["ACES - ACES2065-1", "ACES2065-1", "aces_interchange", "lin_ap0", "aces-2065-1"] {
+            assert_eq!(p(n), ap0, "{n}");
+        }
+        for n in ["ACES - ACEScg", "ACEScg", "lin_ap1", "aces-cg", "ACEScg (AP1, linear, PhotoCraft)"] {
+            assert_eq!(p(n), ap1, "{n}");
+        }
+        for n in ["Utility - Linear - sRGB", "lin_rec709", "Linear Rec.709 (sRGB)", "linear", "linear-srgb"] {
+            assert_eq!(p(n), lin, "{n}");
+        }
+        assert_eq!(p("Utility - Linear - Rec.2020"), Some(linear_rec2020().description.clone()));
+        assert_eq!(p("lin_p3d65"), Some(linear_p3_d65().description.clone()));
+        for n in ["Utility - sRGB - Texture", "sRGB - Texture", "srgb_texture", "sRGB", "Output - sRGB"] {
+            assert_eq!(p(n), Some(Builtin::Srgb.description().to_string()), "{n}");
+        }
+        for n in ["Raw", "Utility - Raw", "Non-Color"] {
+            assert_eq!(p(n), Some("raw".into()), "{n}");
+        }
+        // Roles, log encodings and unknown names are not guessed.
+        for n in ["scene_linear", "ACES - ACEScct", "ACEScc", "ARRI LogC4", "", "  "] {
+            assert_eq!(p(n), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_aces_profiles_round_trip_through_icc() {
+        for p in [aces_2065_1(), linear_rec2020(), linear_p3_d65()] {
+            let parsed = Profile::parse(&p.to_bytes()).unwrap();
+            assert!(parsed.same_colors(p), "{}", p.description);
+        }
+        // AP0 and AP1 are different spaces with the same white.
+        assert!(!aces_2065_1().same_colors(Builtin::AcesCg.profile()));
     }
 }

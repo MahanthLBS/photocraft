@@ -86,6 +86,15 @@ pub(crate) fn check_previews(b: &[u8]) -> Result<(), CodecError> {
     }
 }
 
+/// The `chromaticities` attribute of the file's headers (the same for every part): red, green,
+/// blue and white xy. `None` without one, or when the headers can't be read.
+pub(crate) fn chromaticities(bytes: &[u8]) -> Option<[f32; 8]> {
+    check_previews(bytes).ok()?;
+    let meta = MetaData::read_from_buffered(Cursor::new(bytes), false).ok()?;
+    let c = meta.headers.first()?.shared_attributes.chromaticities?;
+    Some([c.red.0, c.red.1, c.green.0, c.green.1, c.blue.0, c.blue.1, c.white.0, c.white.1])
+}
+
 /// Read the headers without the `exr` crate's validation (it rejects deep parts outright),
 /// after checking every part's declared size against the limits, before any pixel allocation.
 pub(super) fn read_meta(bytes: &[u8], limits: &Limits) -> Result<MetaData, CodecError> {

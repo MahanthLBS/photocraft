@@ -144,25 +144,13 @@ pub(super) fn revert(s: &mut Session) -> Result<Value> {
     Ok(json!({"path": path, "layers": st.doc.layers.len()}))
 }
 
-/// Open a file's bytes, decoding them as the format `as_ext` (Open As) when given.
-/// EXR/HDR rarely states its colour space, so io tags it with the linear-sRGB default.
-/// With File Handling's ACEScg option on, such an EXR opens as ACEScg instead (AP1,
-/// linear) — the working space ACES render pipelines write. Only the io default is
-/// replaced; an embedded or EXIF-declared profile is kept untouched.
-pub(crate) fn tag_exr_colorspace(s: &Session, name: &str, doc: &mut Document) {
-    tag_exr_colorspace_with(s.prefs.get().file_handling.exr_aces_cg, name, doc);
-}
-
-/// [`tag_exr_colorspace`] with the ACEScg option given, for footage decoded while the session is
-/// otherwise borrowed.
-pub(crate) fn tag_exr_colorspace_with(aces_cg: bool, name: &str, doc: &mut Document) {
-    if !name.to_ascii_lowercase().ends_with(".exr") || !aces_cg {
-        return;
-    }
-    let linear = photocraft_cms::Builtin::LinearSrgb.profile().to_bytes();
-    if doc.icc_profile.as_ref().map(|v| v.as_slice()) == Some(linear.as_slice()) {
-        doc.icc_profile = Some(photocraft_cms::Builtin::AcesCg.profile().to_bytes());
-    }
+/// Tag a document opened from the OpenEXR file `name` with the colour space its values are in:
+/// the pipeline's rules and default (AYON sets them at launch), else the file's
+/// `chromaticities` (io's tag), else with File Handling's ACEScg option on ACEScg (AP1, linear:
+/// the working space ACES render pipelines write), else linear sRGB. See
+/// [`super::ExrColor`]. Other files keep their profile.
+pub fn tag_exr_colorspace(s: &Session, name: &str, doc: &mut Document) {
+    super::ExrColor::of(s, None).tag(name, doc);
 }
 
 /// Edit › Preferences › Raw Defaults › Resolution: the ppi a raw developed on open gets, as
